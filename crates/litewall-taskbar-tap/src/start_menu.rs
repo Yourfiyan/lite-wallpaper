@@ -3847,7 +3847,7 @@ unsafe extern "system" fn stc_on_visual_tree_change(
             && cb
                 .ctx
                 .search_probe_budget
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
                 .is_ok()
         {
             let mut root_insp = std::ptr::null_mut();
