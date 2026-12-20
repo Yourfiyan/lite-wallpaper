@@ -91,7 +91,15 @@ pub(crate) struct StartTapSharedState {
     pub(crate) vtc_calls: AtomicU32,
     pub(crate) vtc_apply_ok: AtomicU32,
     pub(crate) diag_advise_hr: AtomicI32,
-    pub(crate) _reserved: [u32; 11],
+    /// Search-host diagnostics (first slots of `_reserved`; the layout and
+    /// version are unchanged, older peers just see zeros):
+    /// 0 = blur targets registered, 1 = blur brushes successfully set,
+    /// 2 = Search tree re-applies, 3 = composition brush failures.
+    pub(crate) search_blur_targets: AtomicU32,
+    pub(crate) search_blur_applied: AtomicU32,
+    pub(crate) search_reapply_count: AtomicU32,
+    pub(crate) search_blur_failures: AtomicU32,
+    pub(crate) _reserved: [u32; 7],
 }
 const _: () = assert!(std::mem::size_of::<StartTapSharedState>() == 128);
 
@@ -539,9 +547,35 @@ pub(crate) fn diag_start_log_reset() {
     }
 }
 
+/// Set once the worker knows it is attached to SearchHost. Lock-free so the
+/// logging path can never deadlock against `active_start_context()`.
+static DIAG_SEARCH_HOST: AtomicBool = AtomicBool::new(false);
+
+/// Line budget for one diag log file. Search needs more headroom than Start
+/// because every SearchHost restart re-dumps its tree, and the Search-specific
+/// diagnostics (blur set/failed per element) are appended after the tree dump.
+fn diag_start_line_limit() -> u32 {
+    if DIAG_SEARCH_HOST.load(Ordering::Acquire) {
+        1600
+    } else {
+        420
+    }
+}
+
+/// Writes `msg` to the Start/Search diag log when this worker is attached to
+/// SearchHost, and to the generic TAP log otherwise (e.g. the explorer taskbar).
+/// Used by shared brush code in `lib.rs` that serves both hosts.
+pub(crate) fn diag_host_log(msg: &str) {
+    if DIAG_SEARCH_HOST.load(Ordering::Acquire) {
+        diag_start_log(msg);
+    } else {
+        crate::diag_log(msg);
+    }
+}
+
 pub(crate) fn diag_start_log(msg: &str) {
     let n = START_DIAG_LINES.fetch_add(1, Ordering::Relaxed);
-    if n >= 420 {
+    if n >= diag_start_line_limit() {
         return;
     }
     if let Some(p) = start_diag_path() {
@@ -565,6 +599,8 @@ struct StartTapContext {
     registry: Arc<Mutex<StartTreeRegistry>>,
     tree_dump_budget: AtomicU32,
     header_dump_budget: AtomicU32,
+    /// Remaining root-subtree probes while Search blur targets are missing.
+    search_probe_budget: AtomicU32,
     /// Which shell process this TAP is attached to. Fixed for the worker's
     /// lifetime; a SearchHost restart creates a brand-new worker instance.
     host: StartHost,
@@ -738,6 +774,22 @@ pub(crate) enum StartTargetKind {
     SearchResultsSurface,
     /// A text input (AutoSuggestBox / TextBox) inside the Search flyout.
     SearchInput,
+}
+
+impl StartTargetKind {
+    /// Targets owned by the Search flyout. They are re-applied whenever the
+    /// SearchHost visual tree changes, because SearchHost rebuilds its
+    /// content on every query/focus change and silently drops our brushes.
+    fn belongs_to_search(self) -> bool {
+        matches!(
+            self,
+            Self::SearchRootBackground
+                | Self::SearchTintLayer
+                | Self::SearchTaskbarBox
+                | Self::SearchResultsSurface
+                | Self::SearchInput
+        )
+    }
 }
 
 /// Which shell host this TAP instance was injected into.
@@ -1067,8 +1119,18 @@ pub(crate) fn classify_start_host_node(
     parent_chain: &[(&str, &str)],
 ) -> Option<StartTargetKind> {
     if host.is_search() {
-        classify_search_node(elem_type, elem_name, parent_chain)
-            .or_else(|| classify_start_node(elem_type, elem_name, parent_chain))
+        // The Search flyout uses the guide's AppBorder/LayerBorder approach;
+        // falling back to the full Start classifier would also style its
+        // AcrylicBorder as a MainSurface and fight the blur. Only the shared
+        // text-input and results handling is reused.
+        classify_search_node(elem_type, elem_name, parent_chain).or_else(|| {
+            match classify_start_node(elem_type, elem_name, parent_chain) {
+                Some(kind @ (StartTargetKind::SearchBox | StartTargetKind::SearchBoxBg)) => {
+                    Some(kind)
+                }
+                _ => None,
+            }
+        })
     } else {
         classify_start_node(elem_type, elem_name, parent_chain)
     }
@@ -1658,6 +1720,9 @@ struct StartTrackedTarget {
     size_modified: bool,
     applied_sig: Option<StartApplySig>,
     reapply_pending: bool,
+    /// Last apply could not set any brush (e.g. DP missing). Kept out of
+    /// `applied_sig` so the target is retried instead of being skipped.
+    apply_failed: bool,
 }
 
 impl Drop for StartTrackedTarget {
@@ -1796,6 +1861,7 @@ unsafe fn register_start_target_on_ui_thread(
         size_modified: false,
         applied_sig: None,
         reapply_pending: false,
+        apply_failed: false,
     };
     let rejected = START_UI_STATE.with(|cell| {
         let Ok(mut state) = cell.try_borrow_mut() else {
@@ -1832,6 +1898,19 @@ unsafe fn register_start_target_on_ui_thread(
         diag_start_log(&format!(
             "Registered {kind:?} name='{name}' key=0x{key:X} handle={handle}"
         ));
+    }
+    if kind.belongs_to_search() {
+        diag_start_log(&format!(
+            "Registered {kind:?} name='{name}' key=0x{key:X} handle={handle}"
+        ));
+        if matches!(
+            kind,
+            StartTargetKind::SearchRootBackground | StartTargetKind::SearchTaskbarBox
+        ) {
+            if let Some(s) = ctx.shared() {
+                s.search_blur_targets.fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
     Some(key)
 }
@@ -1887,6 +1966,48 @@ unsafe fn invalidate_sizing_targets_on_ui_thread(ctx: &Arc<StartTapContext>, tid
                 }
             });
         }
+    }
+}
+
+/// Re-applies every tracked Search target on the calling UI thread.
+///
+/// SearchHost re-creates its visual tree on each open/query, which resets
+/// brushes that were set on the previous instance. Re-running the apply for
+/// all Search targets after any Search tree mutation keeps the blur attached,
+/// mirroring the community mod's VisualTreeWatcher re-apply pattern.
+unsafe fn reapply_search_targets_on_ui_thread(ctx: &StartTapContext) {
+    let keys: Vec<usize> = START_UI_STATE.with(|cell| {
+        cell.try_borrow()
+            .map(|s| {
+                s.targets
+                    .iter()
+                    .filter(|(_, t)| t.kind.belongs_to_search())
+                    .map(|(&k, _)| k)
+                    .collect()
+            })
+            .unwrap_or_default()
+    });
+    if keys.is_empty() {
+        return;
+    }
+    let cfg = ctx.snapshot();
+    if !cfg.enabled || cfg.shutdown {
+        return;
+    }
+    if let Some(s) = ctx.shared() {
+        s.search_reapply_count.fetch_add(1, Ordering::Relaxed);
+    }
+    for key in keys {
+        // Force a fresh apply: the underlying element may be the same handle
+        // with rebuilt brushes, so the applied signature is not trusted.
+        START_UI_STATE.with(|cell| {
+            if let Ok(mut state) = cell.try_borrow_mut() {
+                if let Some(t) = state.targets.get_mut(&key) {
+                    t.applied_sig = None;
+                }
+            }
+        });
+        apply_target_on_ui_thread(ctx, key, &cfg);
     }
 }
 
@@ -3077,17 +3198,28 @@ unsafe fn apply_target_on_ui_thread(
                     // would paint over the blur are cleared afterwards, but the
                     // blur is the primary assignment so the flyout is never
                     // left fully transparent.
-                    let (blur_argb, sigma) = if target.kind == StartTargetKind::SearchTaskbarBox
-                    {
-                        (0x1500_0000, 16.0)
-                    } else {
-                        let tint = match cfg.style {
-                            STYLE_PRISM => 0x2A09_111F,
-                            STYLE_GLASS => 0x26DC_E6F2,
-                            _ => 0x2532_3232,
+                    //
+                    // Tint alphas stay low (guide: TintColor="#25323232") so
+                    // the blur remains visible; the composite is SOURCE_OVER
+                    // (flood over blur).
+                    let (blur_argb, sigma, fallback_argb) =
+                        if target.kind == StartTargetKind::SearchTaskbarBox {
+                            (0x1500_0000, 16.0, 0x4010_1010)
+                        } else {
+                            let tint = match cfg.style {
+                                STYLE_PRISM => 0x2509_111F,
+                                STYLE_GLASS => 0x24DC_E6F2,
+                                _ => 0x2532_3232,
+                            };
+                            (tint, 25.0, 0x3320_2020)
                         };
-                        (tint, 25.0)
-                    };
+                    let elem_name = fe_get_name(target.insp);
+                    let elem_class = insp_get_class_name(target.insp);
+                    let (actual_w, actual_h) = fe_get_actual_size(target.insp);
+                    diag_start_log(&format!(
+                        "Search apply '{elem_name}' type={elem_class} visible={} size={actual_w:.0}x{actual_h:.0}",
+                        ui_is_visible(target.insp)
+                    ));
                     let mut blur_applied = false;
                     let mut last_hr = HRESULT(0);
                     if !props.border_bg.is_null() {
@@ -3095,49 +3227,63 @@ unsafe fn apply_target_on_ui_thread(
                             target.insp,
                             sigma,
                             blur_argb,
-                            0xCC20_2020,
+                            fallback_argb,
                         ) {
                             Ok(brush) => {
                                 last_hr = do_set_value(target.do_iface, props.border_bg, brush);
                                 crate::com_release(brush);
                                 blur_applied = last_hr.is_ok();
+                                diag_start_log(&format!(
+                                    "Search '{elem_name}' blur set hr=0x{:08X} ok={blur_applied}",
+                                    last_hr.0 as u32
+                                ));
                             }
                             Err((stage, hr)) => {
                                 last_hr = hr;
                                 diag_start_log(&format!(
-                                    "Search blur brush fallback at {stage} hr=0x{:08X} for '{}'",
-                                    hr.0 as u32,
-                                    fe_get_name(target.insp)
+                                    "Search '{elem_name}' blur brush failed at {stage} hr=0x{:08X}",
+                                    hr.0 as u32
                                 ));
                             }
                         }
+                    } else {
+                        diag_start_log(&format!(
+                            "Search '{elem_name}': border_bg DP unavailable"
+                        ));
                     }
-                    if !blur_applied && !props.panel_bg.is_null() {
-                        // Fallback: translucent tint instead of real blur.
+                    // `panel_bg` is either the tint fallback (blur failed) or
+                    // an extra opaque layer to clear (blur succeeded) - never
+                    // both, which is why this is one branch and not two.
+                    if !props.panel_bg.is_null() {
+                        let fallback_argb = if blur_applied { 0x0000_0000 } else { blur_argb };
                         last_hr = set_type_matched_brush_dp(
                             target.do_iface,
                             props.panel_bg,
                             &target.orig_bg,
-                            blur_argb,
+                            fallback_argb,
                             true,
                         );
+                        diag_start_log(&format!(
+                            "Search '{elem_name}' panel_bg {} hr=0x{:08X}",
+                            if blur_applied { "cleared" } else { "tint fallback" },
+                            last_hr.0 as u32
+                        ));
                     }
                     ctx.last_hr.store(last_hr.0, Ordering::Release);
                     if let Some(s) = ctx.shared() {
                         s.last_hr.store(last_hr.0, Ordering::Release);
+                        if blur_applied {
+                            s.search_blur_applied.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            s.search_blur_failures.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
-                    if last_hr.is_ok() {
+                    // On failure leave applied_sig unset so this target is
+                    // retried on the next dispatch instead of being skipped
+                    // forever; on success clear a previous failure.
+                    target.apply_failed = !blur_applied;
+                    if blur_applied {
                         ctx.inc_vtc_apply_ok();
-                    }
-                    // Extra opaque layers above the blur must not hide it.
-                    if !props.panel_bg.is_null() {
-                        let _ = set_type_matched_brush_dp(
-                            target.do_iface,
-                            props.panel_bg,
-                            &target.orig_bg,
-                            0x0000_0000,
-                            true,
-                        );
                     }
                     if !props.ctrl_bg.is_null() {
                         let _ = set_type_matched_brush_dp(
@@ -3193,22 +3339,71 @@ unsafe fn apply_target_on_ui_thread(
                         false,
                     );
                     target.bg_modified = false;
+                    target.apply_failed = false;
                 }
             }
             StartTargetKind::SearchTintLayer => {
                 if active {
                     // LayerBorder/AccentLayerBorder is the opaque tint stacked
-                    // over AppBorder; collapsing it reveals the blur.
-                    if !props.collapsed_box.is_null() {
+                    // over AppBorder; collapsing it reveals the blur. Safety
+                    // guard: if a build nests visible content under it,
+                    // collapsing would hide the UI, so fall back to clearing
+                    // its background instead.
+                    let has_visible_children = {
+                        let vth = props.vth_statics;
+                        let mut found = false;
+                        if !vth.is_null() {
+                            let count = vth_get_children_count(vth, target.do_iface).min(8);
+                            for i in 0..count {
+                                let child = vth_get_child(vth, target.do_iface, i);
+                                if !child.is_null() {
+                                    if ui_is_visible(child) {
+                                        found = true;
+                                    }
+                                    com_release(child);
+                                    if found {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        found
+                    };
+                    if !props.collapsed_box.is_null() && !has_visible_children {
                         let _ =
                             do_set_value(target.do_iface, props.ui_visibility, props.collapsed_box);
                         target.vis_modified = true;
+                        diag_start_log(&format!(
+                            "Search tint layer '{}' collapsed",
+                            fe_get_name(target.insp)
+                        ));
+                    } else if !props.border_bg.is_null() {
+                        let _ = set_type_matched_brush_dp(
+                            target.do_iface,
+                            props.border_bg,
+                            &target.orig_border_brush,
+                            0x0000_0000,
+                            true,
+                        );
+                        target.bg_modified = true;
+                        diag_start_log(&format!(
+                            "Search tint layer '{}' cleared (has visible children={has_visible_children})",
+                            fe_get_name(target.insp)
+                        ));
                     }
-                } else if target.vis_modified {
-                    target
-                        .orig_visibility
-                        .restore(target.do_iface, props.ui_visibility, false);
-                    target.vis_modified = false;
+                } else {
+                    if target.vis_modified {
+                        target
+                            .orig_visibility
+                            .restore(target.do_iface, props.ui_visibility, false);
+                        target.vis_modified = false;
+                    }
+                    if target.bg_modified {
+                        target
+                            .orig_border_brush
+                            .restore(target.do_iface, props.border_bg, false);
+                        target.bg_modified = false;
+                    }
                 }
             }
             StartTargetKind::SearchResultsSurface => {
@@ -3299,7 +3494,9 @@ unsafe fn apply_target_on_ui_thread(
         }
     }
 
-    target_owned.applied_sig = Some(sig);
+    // A failed Search apply must not be recorded as applied, otherwise the
+    // `unchanged` fast-path skips it until the config changes.
+    target_owned.applied_sig = if target_owned.apply_failed { None } else { Some(sig) };
     let orphan = START_UI_STATE.with(|cell| {
         if let Ok(mut state) = cell.try_borrow_mut() {
             let still_live = state.in_flight.remove(&key);
@@ -3637,6 +3834,45 @@ unsafe extern "system" fn stc_on_visual_tree_change(
                 || search_root_name);
         drop(reg);
 
+        // SearchHost may already have built its tree before we attached, in
+        // which case VTC never replays AppBorder as an add. Walk from a root
+        // node until a blur target has been found, bounded by a budget so a
+        // constantly-rebuilding tree cannot make this loop forever.
+        if cb.ctx.host.is_search()
+            && relation.parent == 0
+            && !cb
+                .ctx
+                .shared()
+                .is_some_and(|s| s.search_blur_targets.load(Ordering::Acquire) != 0)
+            && cb
+                .ctx
+                .search_probe_budget
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+                .is_ok()
+        {
+            let mut root_insp = std::ptr::null_mut();
+            let diag_vtbl = &**(diag as *const *const IXamlDiagnosticsVtbl);
+            let hr =
+                (diag_vtbl.get_iinspectable_from_handle)(diag, element.handle, &mut root_insp);
+            if hr.is_ok() && !root_insp.is_null() {
+                diag_start_log(&format!(
+                    "Search root probe: walking subtree at {elem_type}#{elem_name}"
+                ));
+                let sub_addr = root_insp as usize;
+                let tid = GetCurrentThreadId();
+                let ctx_c = Arc::clone(&cb.ctx);
+                if !cb.ctx.enqueue_on_tid(tid, true, move || {
+                    let p = sub_addr as *mut c_void;
+                    if !ctx_c.shutdown.load(Ordering::Acquire) {
+                        walk_subtree_for_start_targets(&ctx_c, p, 800, 24);
+                    }
+                    com_release(p);
+                }) {
+                    com_release(root_insp);
+                }
+            }
+        }
+
         let noisy_item = elem_type.ends_with("GridViewItem")
             || elem_type.ends_with("ListViewItem")
             || elem_type.ends_with("GridViewHeaderItem")
@@ -3671,6 +3907,10 @@ unsafe extern "system" fn stc_on_visual_tree_change(
                             kind,
                             StartTargetKind::CompanionSurface | StartTargetKind::CompanionHost
                         );
+                        // SearchHost rebuilds its tree constantly; re-apply all
+                        // Search targets after each Search mutation so earlier
+                        // borders keep their blur on the new instance.
+                        let is_search = kind.belongs_to_search();
                         let ctx_c = Arc::clone(&cb.ctx);
                         let tid = GetCurrentThreadId();
                         if !cb.ctx.enqueue_on_tid(tid, true, move || {
@@ -3680,12 +3920,18 @@ unsafe extern "system" fn stc_on_visual_tree_change(
                                 if is_companion && cfg.enabled {
                                     invalidate_sizing_targets_on_ui_thread(&ctx_c, tid);
                                 }
+                                if is_search && cfg.enabled {
+                                    reapply_search_targets_on_ui_thread(&ctx_c);
+                                }
                             }
                         }) {
                             let cfg = cb.ctx.snapshot();
                             apply_target_on_ui_thread(&cb.ctx, key, &cfg);
                             if is_companion && cfg.enabled {
                                 invalidate_sizing_targets_on_ui_thread(&cb.ctx, tid);
+                            }
+                            if is_search && cfg.enabled {
+                                reapply_search_targets_on_ui_thread(&cb.ctx);
                             }
                         }
                     }
@@ -3720,8 +3966,20 @@ unsafe extern "system" fn stc_on_visual_tree_change(
             }
         }
     } else if mutation_type == 1 {
-        let _ = cb.ctx.registry.lock().unwrap().record_remove(element.handle);
+        let removed_kind = cb.ctx.registry.lock().unwrap().record_remove(element.handle);
         remove_start_handle_on_ui_thread(&cb.ctx, element.handle);
+        if cb.ctx.host.is_search() && removed_kind.is_some_and(StartTargetKind::belongs_to_search)
+        {
+            // SearchHost removed part of its tree (query change / close). The
+            // remaining targets may already be stale; re-apply them.
+            let ctx_c = Arc::clone(&cb.ctx);
+            let tid = GetCurrentThreadId();
+            let _ = cb.ctx.enqueue_on_tid(tid, true, move || {
+                if !ctx_c.shutdown.load(Ordering::Acquire) {
+                    reapply_search_targets_on_ui_thread(&ctx_c);
+                }
+            });
+        }
     }
 
     S_OK
@@ -3881,6 +4139,7 @@ pub(crate) fn run_start_tap_worker(
             };
             // Missing target == pre-Search runtime: this is the Start Menu host.
             let host = StartHost::from_init_target(target.as_deref());
+            DIAG_SEARCH_HOST.store(host.is_search(), Ordering::Release);
             diag_start_log(&format!("StartWorker: host={host:?}"));
             let map_w = wide_z(&map_name);
             let Ok(map_handle) =
@@ -3950,6 +4209,7 @@ pub(crate) fn run_start_tap_worker(
                 })),
                 tree_dump_budget: AtomicU32::new(80),
                 header_dump_budget: AtomicU32::new(32),
+                search_probe_budget: AtomicU32::new(6),
                 host,
             });
 
@@ -4191,8 +4451,8 @@ mod tests {
             ),
             None
         );
-        // The Search host still falls back to the shared Start classifier, so a
-        // node that only makes sense in Start (e.g. AcrylicBorder) keeps working.
+        // The Search host does NOT reuse the Start surface classifier: styling
+        // its AcrylicBorder as a MainSurface would fight the AppBorder blur.
         assert_eq!(
             classify_start_host_node(
                 StartHost::Search,
@@ -4200,7 +4460,17 @@ mod tests {
                 "AcrylicBorder",
                 &[]
             ),
-            Some(StartTargetKind::MainSurface)
+            None
+        );
+        // Shared text-input handling is still reused via the Start classifier.
+        assert_eq!(
+            classify_start_host_node(
+                StartHost::Search,
+                "Windows.UI.Xaml.Controls.Primitives.ToggleButton",
+                "SearchBoxToggleButton",
+                &[]
+            ),
+            Some(StartTargetKind::SearchBox)
         );
     }
 

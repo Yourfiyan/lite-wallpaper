@@ -68,7 +68,13 @@ struct StartTapSharedState {
     vtc_calls: AtomicU32,
     vtc_apply_ok: AtomicU32,
     diag_advise_hr: AtomicI32,
-    _reserved: [u32; 11],
+    // Search-host diagnostics (first slots of the former `_reserved`; layout
+    // and version are unchanged, older peers just see zeros).
+    search_blur_targets: AtomicU32,
+    search_blur_applied: AtomicU32,
+    search_reapply_count: AtomicU32,
+    search_blur_failures: AtomicU32,
+    _reserved: [u32; 7],
 }
 const _: () = assert!(std::mem::size_of::<StartTapSharedState>() == 128);
 
@@ -109,6 +115,10 @@ struct StartTapTelemetry {
     vtc_calls: u32,
     vtc_apply_ok: u32,
     diag_advise_hr: i32,
+    blur_targets: u32,
+    blur_applied: u32,
+    reapply_count: u32,
+    blur_failures: u32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -703,6 +713,10 @@ impl StartHostTapBridge {
             vtc_calls: 0,
             vtc_apply_ok: 0,
             diag_advise_hr: 0,
+            blur_targets: 0,
+            blur_applied: 0,
+            reapply_count: 0,
+            blur_failures: 0,
         };
         if windows_build() < 22000 {
             out.status = TapStatus::NotNeeded;
@@ -714,6 +728,10 @@ impl StartHostTapBridge {
             out.vtc_calls = s.vtc_calls.load(Ordering::Acquire);
             out.vtc_apply_ok = s.vtc_apply_ok.load(Ordering::Acquire);
             out.diag_advise_hr = s.diag_advise_hr.load(Ordering::Acquire);
+            out.blur_targets = s.search_blur_targets.load(Ordering::Acquire);
+            out.blur_applied = s.search_blur_applied.load(Ordering::Acquire);
+            out.reapply_count = s.search_reapply_count.load(Ordering::Acquire);
+            out.blur_failures = s.search_blur_failures.load(Ordering::Acquire);
             if !enable_tap {
                 out.status = TapStatus::Disabled;
                 return out;
@@ -1196,6 +1214,13 @@ impl StartMenuController {
                 "search_styled_surfaces",
                 f64::from(search_telem.styled_surfaces),
             )
+            // Search blur diagnostics: targets = AppBorder/etc. seen,
+            // applied = blur brushes set, reapply = tree-change re-applies,
+            // failures = composition/brush assignment failures.
+            .set("search_blur_targets", f64::from(search_telem.blur_targets))
+            .set("search_blur_applied", f64::from(search_telem.blur_applied))
+            .set("search_reapply_count", f64::from(search_telem.reapply_count))
+            .set("search_blur_failures", f64::from(search_telem.blur_failures))
             .set("status_note", note)
             .set("windows_build", f64::from(build));
         obj
@@ -1223,6 +1248,23 @@ mod tests {
         assert_eq!(std::mem::offset_of!(StartTapSharedState, applied_seq), 60);
         assert_eq!(std::mem::offset_of!(StartTapSharedState, runtime_pid), 68);
         assert_eq!(std::mem::offset_of!(StartTapSharedState, diag_advise_hr), 80);
+        // Search diagnostics live in the former reserved tail.
+        assert_eq!(
+            std::mem::offset_of!(StartTapSharedState, search_blur_targets),
+            84
+        );
+        assert_eq!(
+            std::mem::offset_of!(StartTapSharedState, search_blur_applied),
+            88
+        );
+        assert_eq!(
+            std::mem::offset_of!(StartTapSharedState, search_reapply_count),
+            92
+        );
+        assert_eq!(
+            std::mem::offset_of!(StartTapSharedState, search_blur_failures),
+            96
+        );
     }
 
     #[test]

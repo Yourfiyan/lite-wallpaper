@@ -3596,8 +3596,14 @@ unsafe extern "system" fn lgb_ovr_on_connected(this: *mut c_void) -> HRESULT {
         type PutCompBrushFn = unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT;
         let put_brush: PutCompBrushFn = vtable_slot(protected, 7);
         // Never propagate transient DeviceLost / GPU-switch HRESULTs into XAML visual tree callbacks.
-        let _ = put_brush(protected, outer.comp_brush);
+        let hr = put_brush(protected, outer.comp_brush);
+        start_menu::diag_host_log(&format!(
+            "SearchBlur: OnConnected put_CompositionBrush hr=0x{:08X}",
+            hr.0 as u32
+        ));
         com_release(protected);
+    } else {
+        start_menu::diag_host_log("SearchBlur: OnConnected QI protected failed");
     }
     S_OK
 }
@@ -3607,6 +3613,7 @@ unsafe extern "system" fn lgb_ovr_on_disconnected(this: *mut c_void) -> HRESULT 
     if outer.refs.load(Ordering::Acquire) >= DESTROYING_REFS || outer.inner.is_null() {
         return S_OK;
     }
+    start_menu::diag_host_log("SearchBlur: OnDisconnected (XAML dropped the composition brush)");
     let protected = com_qi(outer.inner, &IID_IXAML_COMPOSITION_BRUSH_BASE_PROTECTED);
     if !protected.is_null() {
         type PutCompBrushFn = unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT;
@@ -3853,8 +3860,9 @@ unsafe fn composition_blur_brush_with_compositor(
     let alpha_q = (tint_alpha * 100.0).round() as u32;
     let tint_rgb = tint_argb & 0x00FF_FFFF;
     // Saturation 1.0 (no saturation node) distinguishes this from liquid glass,
-    // whose keys carry the real saturation value.
-    const BLUR_SATURATION_BITS: u32 = 1.0f32.to_bits();
+    // whose keys carry the real saturation value. Literal bits: `f32::to_bits`
+    // is not const on the workspace MSRV (1.85).
+    const BLUR_SATURATION_BITS: u32 = 0x3F80_0000; // 1.0f32.to_bits()
     let factory_key: EffectFactoryKey = (
         canonical_iunknown_key(compositor.as_raw()),
         blur_sigma.to_bits(),
@@ -3868,9 +3876,15 @@ unsafe fn composition_blur_brush_with_compositor(
             .and_then(|s| s.effect_factories.get(&factory_key).cloned())
     });
     let factory = if let Some(f) = cached_factory {
+        start_menu::diag_host_log("SearchBlur: reusing cached effect factory");
         f
     } else {
-        let Ok(src_param) = CompositionEffectSourceParameter::Create(&HSTRING::from("Backdrop"))
+        // The source parameter name must match SetSourceParameter exactly.
+        // TranslucentTB/Windhawk use lowercase L"backdrop"; WinRT is
+        // case-insensitive, but keep one shared constant so the two calls can
+        // never drift apart.
+        const BACKDROP_PARAM: &str = "Backdrop";
+        let Ok(src_param) = CompositionEffectSourceParameter::Create(&HSTRING::from(BACKDROP_PARAM))
         else {
             return Err(("CompositionEffectSourceParameter::Create", E_FAIL));
         };
@@ -3898,7 +3912,9 @@ unsafe fn composition_blur_brush_with_compositor(
                 return Err(("flood PropertyValue", E_FAIL));
             };
             let flood_node = D2dEffectNode::create(CLSID_D2D1_FLOOD, vec![p_flood], &[]);
-            let Some(p_mode) = pv_u32(0) else {
+            // D2D1_COMPOSITE_MODE_SOURCE_OVER (1): tint over blur, matching the
+            // community brush. Not the default, so set it explicitly.
+            let Some(p_mode) = pv_u32(1) else {
                 com_release(flood_node);
                 com_release(current_node);
                 return Err(("composite PropertyValue", E_FAIL));
@@ -3932,17 +3948,35 @@ unsafe fn composition_blur_brush_with_compositor(
         Ok(b) => b,
         Err(e) => return Err(("CreateEffectFactory::CreateBrush", e.code())),
     };
-    let backdrop_brush = match compositor.CreateBackdropBrush() {
-        Ok(b) => b,
-        Err(e) => return Err(("CreateBackdropBrush", e.code())),
+    // HostBackdrop samples what is behind the *window* (the desktop), which is
+    // what system flyouts blur. CreateBackdropBrush samples the app's own
+    // composition tree, so any opaque root container behind the target turns
+    // the blur into flat gray. Prefer HostBackdrop and fall back to Backdrop
+    // only if the OS refuses it.
+    let backdrop_source = match compositor.CreateHostBackdropBrush() {
+        Ok(b) => {
+            start_menu::diag_host_log("SearchBlur: using HostBackdrop source");
+            b
+        }
+        Err(e) => {
+            diag_log(&format!(
+                "SearchBlur: HostBackdrop unavailable hr=0x{:08X}; using Backdrop",
+                e.code().0 as u32
+            ));
+            match compositor.CreateBackdropBrush() {
+                Ok(b) => b,
+                Err(e) => return Err(("CreateBackdropBrush", e.code())),
+            }
+        }
     };
-    if let Err(e) = effect_brush.SetSourceParameter(&HSTRING::from("Backdrop"), &backdrop_brush) {
+    if let Err(e) = effect_brush.SetSourceParameter(&HSTRING::from("Backdrop"), &backdrop_source) {
         return Err(("SetSourceParameter", e.code()));
     }
     let comp_brush_raw = match effect_brush.cast::<ICompositionBrush>() {
         Ok(b) => b.into_raw(),
         Err(e) => return Err(("cast<ICompositionBrush>", e.code())),
     };
+    start_menu::diag_host_log("SearchBlur: composition brush created");
     xaml_brush_from_composition(comp_brush_raw, fallback_argb)
 }
 
@@ -3967,7 +4001,7 @@ pub(crate) unsafe fn liquid_glass_brush(
         Ok(brush) => (Some(brush), 1),
         Err((stage, hr)) => {
             if !LOGGED_COMPOSITION_FALLBACK.swap(true, Ordering::AcqRel) {
-                diag_log(&format!(
+                start_menu::diag_host_log(&format!(
                     "CompositionLiquidGlass fallback at {stage} hr=0x{:08X}",
                     hr.0 as u32
                 ));
