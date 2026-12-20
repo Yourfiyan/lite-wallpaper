@@ -642,9 +642,13 @@ impl StartHostTapBridge {
     /// paths; the resident Start Menu worker keeps its mapping because it is
     /// re-attached without a new injection.
     fn request_worker_shutdown(&mut self) {
+        // Update `seq` before borrowing the shared view: `shared()` borrows
+        // `self` immutably for the whole block, so mutating `self.seq` inside
+        // it would conflict (E0506).
+        let next_seq = self.seq.wrapping_add(1).max(1);
+        self.seq = next_seq;
+        let config_event = self.config_event;
         if let Some(s) = self.shared() {
-            let next_seq = self.seq.wrapping_add(1).max(1);
-            self.seq = next_seq;
             s.enabled.store(0, Ordering::Release);
             s.hide_recommended.store(0, Ordering::Release);
             s.hide_all_apps.store(0, Ordering::Release);
@@ -652,9 +656,9 @@ impl StartHostTapBridge {
             s.hide_footer.store(0, Ordering::Release);
             s.seq.store(next_seq, Ordering::Release);
             s.shutdown.store(1, Ordering::Release);
-            if !self.config_event.0.is_null() {
+            if !config_event.0.is_null() {
                 unsafe {
-                    let _ = SetEvent(self.config_event);
+                    let _ = SetEvent(config_event);
                 }
             }
             if s.tap_attached.load(Ordering::Acquire) != 0 {
