@@ -606,6 +606,23 @@ struct StartTapContext {
     host: StartHost,
 }
 
+/// Atomically decrements a probe budget, returning false when it is already
+/// zero. Spelled with a `compare_exchange` loop on purpose: `fetch_update` is
+/// deprecated on newer Rust, while its replacement `try_update` needs Rust
+/// 1.95 and the workspace MSRV is 1.85.
+fn decrement_probe_budget(budget: &AtomicU32) -> bool {
+    let mut current = budget.load(Ordering::Acquire);
+    loop {
+        let Some(next) = current.checked_sub(1) else {
+            return false;
+        };
+        match budget.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
 impl StartTapContext {
     fn snapshot(&self) -> StartConfigSnapshot {
         *self.config.lock().unwrap()
@@ -3844,11 +3861,7 @@ unsafe extern "system" fn stc_on_visual_tree_change(
                 .ctx
                 .shared()
                 .is_some_and(|s| s.search_blur_targets.load(Ordering::Acquire) != 0)
-            && cb
-                .ctx
-                .search_probe_budget
-                .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
-                .is_ok()
+            && decrement_probe_budget(&cb.ctx.search_probe_budget)
         {
             let mut root_insp = std::ptr::null_mut();
             let diag_vtbl = &**(diag as *const *const IXamlDiagnosticsVtbl);
