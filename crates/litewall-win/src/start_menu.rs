@@ -836,13 +836,11 @@ fn search_host_window_pid() -> u32 {
         }
         // Verify the owning process really is SearchHost.exe; CoreWindow is a
         // generic class shared by many shell processes (Start, lock screen...).
-        let mut session_ok = false;
         let mut own_session = 0u32;
         let _ = ProcessIdToSessionId(GetCurrentProcessId(), &mut own_session);
         let mut sess = u32::MAX;
-        if ProcessIdToSessionId(pid, &mut sess).is_ok() && sess == own_session {
-            session_ok = true;
-        }
+        let session_ok =
+            ProcessIdToSessionId(pid, &mut sess).is_ok() && sess == own_session;
         if session_ok && process_name_matches(pid, "SearchHost.exe") {
             ctx.found_pid = pid;
             return BOOL(0);
@@ -897,6 +895,12 @@ fn process_name_matches(pid: u32, expected: &str) -> bool {
 struct SearchHostBridge {
     bridge: StartHostTapBridge,
     attached_pid: u32,
+}
+
+impl Default for SearchHostBridge {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SearchHostBridge {
@@ -1059,12 +1063,20 @@ impl StartMenuController {
         (menu, search)
     }
 
-    fn primary_status(menu: &StartTapTelemetry, search: &StartTapTelemetry) -> TapStatus {
+    /// Decides which host's telemetry is reported. The Search flyout is the
+    /// primary surface only when it is attached and the Start Menu host is not
+    /// (or is idle). Shared by `status_signature` and `status_json` so the
+    /// status string and its telemetry fields can never disagree.
+    fn search_is_primary(menu: &StartTapTelemetry, search: &StartTapTelemetry) -> bool {
         if matches!(menu.status, TapStatus::Attached) {
-            menu.status
-        } else if matches!(search.status, TapStatus::Attached) {
-            search.status
-        } else if matches!(menu.status, TapStatus::Disabled | TapStatus::NotNeeded) {
+            return false;
+        }
+        matches!(search.status, TapStatus::Attached)
+            || matches!(menu.status, TapStatus::Disabled | TapStatus::NotNeeded)
+    }
+
+    fn primary_status(menu: &StartTapTelemetry, search: &StartTapTelemetry) -> TapStatus {
+        if Self::search_is_primary(menu, search) {
             search.status
         } else {
             menu.status
@@ -1093,13 +1105,7 @@ impl StartMenuController {
         let build = windows_build();
         let (menu_telem, search_telem) = self.hosts_summary();
         let tap_status = Self::primary_status(&menu_telem, &search_telem);
-        // Mirror `primary_status` exactly so telemetry values (HRESULT, VTC
-        // counters) always describe the same host that produced the status.
-        let telem = if matches!(menu_telem.status, TapStatus::Attached) {
-            &menu_telem
-        } else if matches!(search_telem.status, TapStatus::Attached)
-            || matches!(menu_telem.status, TapStatus::Disabled | TapStatus::NotNeeded)
-        {
+        let telem = if Self::search_is_primary(&menu_telem, &search_telem) {
             &search_telem
         } else {
             &menu_telem
