@@ -84,3 +84,71 @@ jobs:
             target/windows-binaries/LiteWallpaper.exe
             target/windows-binaries/LiteWallpaperRuntime.exe
             target/windows-binaries/litewall_taskbar_tap.dll
+  # Headless visual capture of the Search flyout. Runs the real app on the
+  # runner's interactive session, opens Start, types, and screenshots the
+  # SearchHost window so the blur can be inspected from artifact pixels
+  # instead of guessing on a remote machine.
+  search-flyout-capture:
+    runs-on: windows-latest
+    # Only meaningful on the transparency feature branch; skip elsewhere to
+    # keep other branches fast.
+    if: contains(github.ref_name, 'searchhost-transparency')
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build Release Windows binaries
+        shell: pwsh
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --release --workspace
+      - name: Launch app, open Start, type, capture Search flyout
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $dest = "$env:GITHUB_WORKSPACE/capture"
+          New-Item -ItemType Directory -Path $dest -Force | Out-Null
+
+          # Unblock downloaded files and start the runtime + UI.
+          Get-ChildItem target/release -Filter *.exe | Unblock-File
+          Get-ChildItem target/release -Filter *.dll | Unblock-File
+          Start-Process -FilePath "$env:GITHUB_WORKSPACE/target/release/LiteWallpaperRuntime.exe"
+          Start-Sleep -Seconds 8
+          Start-Process -FilePath "$env:GITHUB_WORKSPACE/target/release/LiteWallpaper.exe"
+          Start-Sleep -Seconds 12
+
+          # Bring the shell to the foreground and open Start, then type.
+          Add-Type -AssemblyName System.Windows.Forms
+          $shell = New-Object -ComObject WScript.Shell
+          $shell.SendKeys('{LWIN}')
+          Start-Sleep -Seconds 3
+          $shell.SendKeys('notepad')
+          Start-Sleep -Seconds 4
+
+          # Screenshot the whole desktop (the flyout is an overlay window).
+          Add-Type -AssemblyName System.Drawing
+          $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $bmp = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
+          $g = [System.Drawing.Graphics]::FromImage($bmp)
+          $g.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+          $shot = Join-Path $dest 'search-flyout.png'
+          $bmp.Save($shot, [System.Drawing.Imaging.ImageFormat]::Png)
+          $g.Dispose(); $bmp.Dispose()
+          Write-Host "Saved $shot"
+
+          # Dump the diagnostic log the app writes, if any.
+          foreach ($p in @("$env:LOCALAPPDATA/LiteWallpaper/start-tap-diag.log", "$env:LOCALAPPDATA/LiteWallpaper/logs/start-tap-diag.log")) {
+            if (Test-Path -LiteralPath $p) { Copy-Item -LiteralPath $p -Destination $dest -Force; Write-Host "Copied $p" }
+          }
+          Get-ChildItem -Path "$env:LOCALAPPDATA/LiteWallpaper" -Recurse -Filter *.log -ErrorAction SilentlyContinue | Copy-Item -Destination $dest -Force -ErrorAction SilentlyContinue
+
+          # Kill the app so the runner can clean up.
+          Get-Process LiteWallpaper, LiteWallpaperRuntime -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: search-flyout-capture
+          if-no-files-found: warn
+          path: capture/**
