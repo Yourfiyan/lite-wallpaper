@@ -725,9 +725,15 @@ pub(crate) enum StartTargetKind {
     AllAppsSection,
     FooterSection,
     FooterFrame,
-    /// Opaque root brush/container of the Search flyout (XAML root or WebView2
-    /// host background) that would otherwise paint over the tinted surface.
+    /// Primary blur surface of the Search flyout (`AppBorder` /
+    /// `AccentAppBorder`): gets a real backdrop blur brush.
     SearchRootBackground,
+    /// Opaque tint layer above the blur surface (`LayerBorder` /
+    /// `AccentLayerBorder`): collapsed so the blur is visible.
+    SearchTintLayer,
+    /// Taskbar search box border (`TaskbarSearchBackground`): blurred with a
+    /// lighter tint to match the flyout.
+    SearchTaskbarBox,
     /// The Search results list / content presenter background.
     SearchResultsSurface,
     /// A text input (AutoSuggestBox / TextBox) inside the Search flyout.
@@ -960,10 +966,16 @@ fn name_looks_like_search_root(name: &str, elem_type: &str) -> bool {
         || t.contains("webview2")
 }
 
-/// Search flyout classifier. SearchHost's tree is much smaller than Start's and
-/// differs between builds (the results area is partly a WebView2/ContentIsland
-/// on 24H2+), so matching is name-based with type fallbacks instead of relying
-/// on a fixed layout. Anything not matched here is left alone.
+/// Search flyout classifier.
+///
+/// SearchHost's tree differs between builds, but the element names used by the
+/// community styling guide (`Border#AppBorder`, `Border#AccentAppBorder`,
+/// `Border#LayerBorder`, `Border#AccentLayerBorder`,
+/// `Border#TaskbarSearchBackground`) are stable across Windows 11 24H2/25H2, so
+/// matching is name-based with type guards. Anything not matched is left alone.
+///
+/// The guide's approach is not merely to clear the background: the AppBorder
+/// gets a real blur brush, and the LayerBorder tint on top of it is collapsed.
 pub(crate) fn classify_search_node(
     elem_type: &str,
     elem_name: &str,
@@ -991,6 +1003,34 @@ pub(crate) fn classify_search_node(
         || elem_type.ends_with("ListView")
         || elem_type.ends_with("GridView");
 
+    // Primary blur surface: AppBorder (normal) and AccentAppBorder (when
+    // "Show accent color on Start and taskbar" is enabled). Exactly one is
+    // typically present, but both are handled if a build hosts both.
+    if is_border && matches!(elem_name, "AppBorder" | "AccentAppBorder") {
+        return Some(StartTargetKind::SearchRootBackground);
+    }
+    // Tint layer stacked above the AppBorder; collapsing it lets the blur show.
+    if is_border && matches!(elem_name, "LayerBorder" | "AccentLayerBorder") {
+        return Some(StartTargetKind::SearchTintLayer);
+    }
+    // The taskbar search box (and its focus/accent variants) gets its own
+    // lighter blur so it matches the flyout instead of staying opaque.
+    if is_border
+        && matches!(
+            elem_name,
+            "TaskbarSearchBackground"
+                | "TaskbarSearchAccentBackground"
+                | "TaskbarSearchBackgroundAccent"
+        )
+    {
+        return Some(StartTargetKind::SearchTaskbarBox);
+    }
+    // Optional shadow/border decorations: only transparency is touched, and
+    // only when they are clearly part of the search chrome.
+    if is_border && matches!(elem_name, "dropshadow" | "DropShadow") && under_search_root {
+        return Some(StartTargetKind::SearchRootBackground);
+    }
+
     // Text input: AutoSuggestBox contains a TextBox; style both so the caret
     // and placeholder stay readable over the tinted surface.
     if elem_type.ends_with("AutoSuggestBox")
@@ -999,24 +1039,6 @@ pub(crate) fn classify_search_node(
         || elem_name.eq_ignore_ascii_case("QueryTextBox")
     {
         return Some(StartTargetKind::SearchInput);
-    }
-
-    // The opaque root of the flyout: a named root container, the window root
-    // grid, or any border/grid directly under the ContentIsland/WebView2 host.
-    let root_names = [
-        "RootGrid",
-        "SearchRootGrid",
-        "SearchRoot",
-        "RootBorder",
-        "SearchBackground",
-        "BackgroundGrid",
-        "MainGrid",
-        "ContentRoot",
-    ];
-    if (is_border || is_grid)
-        && (root_names.contains(&elem_name) || (under_search_root && parent_chain.len() <= 2))
-    {
-        return Some(StartTargetKind::SearchRootBackground);
     }
 
     // Results area: the list/presenter that hosts suggestions or results.
@@ -1101,6 +1123,16 @@ impl StartTreeRegistry {
         }
         self.descriptors
             .insert(handle, (elem_type.to_string(), elem_name.to_string()));
+        if self.host.is_search() && matches!(elem_name, "AppBorder" | "AccentAppBorder") {
+            // Log once per worker which guide elements this build exposes so
+            // missing names (build differences) are visible in the diag log.
+            static LOGGED_SEARCH_ROOT: AtomicBool = AtomicBool::new(false);
+            if !LOGGED_SEARCH_ROOT.swap(true, Ordering::AcqRel) {
+                diag_start_log(&format!(
+                    "SearchHost guide elements: found '{elem_name}' ({elem_type})"
+                ));
+            }
+        }
         let owned_chain = self.parent_chain(handle);
         let refs: Vec<(&str, &str)> = owned_chain
             .iter()
@@ -2209,12 +2241,14 @@ unsafe fn apply_target_on_ui_thread(
                     .orig_margin
                     .ensure_captured(target.do_iface, props.fe_margin, unset);
             }
-            StartTargetKind::SearchRootBackground | StartTargetKind::SearchResultsSurface => {
+            StartTargetKind::SearchRootBackground
+            | StartTargetKind::SearchTaskbarBox
+            | StartTargetKind::SearchResultsSurface => {
                 // Search containers expose their opaque background through
                 // different DPs depending on whether the node is a Border, a
                 // Grid/Panel or a Control. Capture every candidate so the
-                // apply step can clear whichever one this build actually uses
-                // and restore it exactly afterwards.
+                // apply step can replace/clear whichever one this build
+                // actually uses and restore it exactly afterwards.
                 target
                     .orig_bg
                     .ensure_captured(target.do_iface, props.panel_bg, unset);
@@ -2227,6 +2261,23 @@ unsafe fn apply_target_on_ui_thread(
                 target
                     .orig_ctrl_bg
                     .ensure_captured(target.do_iface, props.ctrl_bg, unset);
+                // AppBorder-specific chrome from the styling guide:
+                // BorderThickness=0 and CornerRadius=15.
+                target.orig_border_thickness.ensure_captured(
+                    target.do_iface,
+                    props.border_thickness,
+                    unset,
+                );
+                target.orig_corner_radius.ensure_captured(
+                    target.do_iface,
+                    props.border_corner_radius,
+                    unset,
+                );
+            }
+            StartTargetKind::SearchTintLayer => {
+                target
+                    .orig_visibility
+                    .ensure_captured(target.do_iface, props.ui_visibility, unset);
             }
             StartTargetKind::SearchInput => {
                 target
@@ -2287,12 +2338,15 @@ unsafe fn apply_target_on_ui_thread(
                 | StartTargetKind::AllAppsSection
                 | StartTargetKind::FooterSection => watch(props.ui_visibility, PROP_VISIBILITY),
                 StartTargetKind::FooterFrame => watch(props.panel_bg, PROP_PANEL_BG),
-                StartTargetKind::SearchRootBackground | StartTargetKind::SearchResultsSurface => {
+                StartTargetKind::SearchRootBackground
+                | StartTargetKind::SearchTaskbarBox
+                | StartTargetKind::SearchResultsSurface => {
                     // SearchHost re-creates its content on every query, so the
-                    // opaque background is re-applied whenever XAML sets it.
+                    // background is re-applied whenever XAML sets it.
                     watch(props.panel_bg, PROP_PANEL_BG);
                     watch(props.border_bg, PROP_BORDER_BG);
                 }
+                StartTargetKind::SearchTintLayer => watch(props.ui_visibility, PROP_VISIBILITY),
                 StartTargetKind::SearchInput => watch(props.ctrl_bg, PROP_CTRL_BG),
                 StartTargetKind::DropShadow | StartTargetKind::SizingFrame => {}
             }
@@ -3015,16 +3069,152 @@ unsafe fn apply_target_on_ui_thread(
                     target.bg_modified = false;
                 }
             }
-            StartTargetKind::SearchRootBackground | StartTargetKind::SearchResultsSurface => {
+            StartTargetKind::SearchRootBackground | StartTargetKind::SearchTaskbarBox => {
                 if active {
-                    // Windows 11 Search paints an opaque root background (a
-                    // solid brush on the XAML root, and on 24H2+ a solid
-                    // ContentIsland/WebView2 backdrop). Make every candidate
-                    // fully transparent instead of swapping in a tinted brush:
-                    // the tint is drawn by the Start-style surface targets and
-                    // a second opaque layer here would double-darken results.
-                    // Alpha 0 keeps the brush object type intact so the Visual
-                    // StateManager ColorAnimations do not throw 0x800F1000.
+                    // Real blur, as in the community guide: AppBorder (and the
+                    // taskbar search box) get a backdrop blur brush instead of
+                    // merely a transparent fill. SolidColor/accent layers that
+                    // would paint over the blur are cleared afterwards, but the
+                    // blur is the primary assignment so the flyout is never
+                    // left fully transparent.
+                    let (blur_argb, sigma) = if target.kind == StartTargetKind::SearchTaskbarBox
+                    {
+                        (0x1500_0000, 16.0)
+                    } else {
+                        let tint = match cfg.style {
+                            STYLE_PRISM => 0x2A09_111F,
+                            STYLE_GLASS => 0x26DC_E6F2,
+                            _ => 0x2532_3232,
+                        };
+                        (tint, 25.0)
+                    };
+                    let mut blur_applied = false;
+                    let mut last_hr = HRESULT(0);
+                    if !props.border_bg.is_null() {
+                        match crate::composition_blur_brush(
+                            target.insp,
+                            sigma,
+                            blur_argb,
+                            0xCC20_2020,
+                        ) {
+                            Ok(brush) => {
+                                last_hr = do_set_value(target.do_iface, props.border_bg, brush);
+                                crate::com_release(brush);
+                                blur_applied = last_hr.is_ok();
+                            }
+                            Err((stage, hr)) => {
+                                last_hr = hr;
+                                diag_start_log(&format!(
+                                    "Search blur brush fallback at {stage} hr=0x{:08X} for '{}'",
+                                    hr.0 as u32,
+                                    fe_get_name(target.insp)
+                                ));
+                            }
+                        }
+                    }
+                    if !blur_applied && !props.panel_bg.is_null() {
+                        // Fallback: translucent tint instead of real blur.
+                        last_hr = set_type_matched_brush_dp(
+                            target.do_iface,
+                            props.panel_bg,
+                            &target.orig_bg,
+                            blur_argb,
+                            true,
+                        );
+                    }
+                    ctx.last_hr.store(last_hr.0, Ordering::Release);
+                    if let Some(s) = ctx.shared() {
+                        s.last_hr.store(last_hr.0, Ordering::Release);
+                    }
+                    if last_hr.is_ok() {
+                        ctx.inc_vtc_apply_ok();
+                    }
+                    // Extra opaque layers above the blur must not hide it.
+                    if !props.panel_bg.is_null() {
+                        let _ = set_type_matched_brush_dp(
+                            target.do_iface,
+                            props.panel_bg,
+                            &target.orig_bg,
+                            0x0000_0000,
+                            true,
+                        );
+                    }
+                    if !props.ctrl_bg.is_null() {
+                        let _ = set_type_matched_brush_dp(
+                            target.do_iface,
+                            props.ctrl_bg,
+                            &target.orig_ctrl_bg,
+                            0x0000_0000,
+                            true,
+                        );
+                    }
+                    // Guide: BorderThickness=0, CornerRadius=15 (10 for the
+                    // taskbar box).
+                    if !props.border_thickness.is_null() {
+                        set_boxed_thickness_dp(
+                            target.do_iface,
+                            props.border_thickness,
+                            props.border_thickness,
+                            0,
+                            0,
+                            0,
+                            0,
+                        );
+                    }
+                    if !props.border_corner_radius.is_null() {
+                        set_corner_radius_dp(
+                            target.do_iface,
+                            props.border_corner_radius,
+                            props.border_corner_radius,
+                            if target.kind == StartTargetKind::SearchTaskbarBox {
+                                10
+                            } else {
+                                15
+                            },
+                        );
+                    }
+                    target.bg_modified = true;
+                } else if target.bg_modified {
+                    target.orig_bg.restore(target.do_iface, props.panel_bg, false);
+                    target
+                        .orig_border_brush
+                        .restore(target.do_iface, props.border_bg, false);
+                    target
+                        .orig_ctrl_bg
+                        .restore(target.do_iface, props.ctrl_bg, false);
+                    target.orig_border_thickness.restore(
+                        target.do_iface,
+                        props.border_thickness,
+                        false,
+                    );
+                    target.orig_corner_radius.restore(
+                        target.do_iface,
+                        props.border_corner_radius,
+                        false,
+                    );
+                    target.bg_modified = false;
+                }
+            }
+            StartTargetKind::SearchTintLayer => {
+                if active {
+                    // LayerBorder/AccentLayerBorder is the opaque tint stacked
+                    // over AppBorder; collapsing it reveals the blur.
+                    if !props.collapsed_box.is_null() {
+                        let _ =
+                            do_set_value(target.do_iface, props.ui_visibility, props.collapsed_box);
+                        target.vis_modified = true;
+                    }
+                } else if target.vis_modified {
+                    target
+                        .orig_visibility
+                        .restore(target.do_iface, props.ui_visibility, false);
+                    target.vis_modified = false;
+                }
+            }
+            StartTargetKind::SearchResultsSurface => {
+                if active {
+                    // Results content sits above the blurred shell; keep it
+                    // transparent so text stays readable on the blur.
                     if !props.panel_bg.is_null() {
                         let _ = set_type_matched_brush_dp(
                             target.do_iface,
@@ -3817,12 +4007,29 @@ pub(crate) fn run_start_tap_worker(
 
                 let mut snap = StartConfigSnapshot::from_shared(shared);
                 if snap.shutdown {
+                    // Restore everything we changed before the DLL unloads;
+                    // skipping this would leave blurred/collapsed elements in
+                    // the host until it restarts.
+                    let off = StartConfigSnapshot {
+                        enabled: false,
+                        shutdown: true,
+                        ..StartConfigSnapshot::default()
+                    };
+                    ctx.set_config(off);
+                    dispatch_restore_sync(&ctx, 250);
                     break;
                 }
                 if snap.seq != last_seq {
                     // Coalesce any burst that landed before wake.
                     snap = StartConfigSnapshot::from_shared(shared);
                     if snap.shutdown {
+                        let off = StartConfigSnapshot {
+                            enabled: false,
+                            shutdown: true,
+                            ..StartConfigSnapshot::default()
+                        };
+                        ctx.set_config(off);
+                        dispatch_restore_sync(&ctx, 250);
                         break;
                     }
                     last_seq = snap.seq;
@@ -3908,14 +4115,35 @@ mod tests {
 
     #[test]
     fn search_root_and_input_classify_without_colliding_with_start_nodes() {
-        // Opaque Search root directly under the window content island.
+        // Blur surface: AppBorder, and the accent variant when accent color is on.
+        for name in ["AppBorder", "AccentAppBorder"] {
+            assert_eq!(
+                classify_search_node("Windows.UI.Xaml.Controls.Border", name, &[]),
+                Some(StartTargetKind::SearchRootBackground),
+                "{name} must receive the blur brush"
+            );
+        }
+        // Tint layer on top of the blur must be collapsed.
+        for name in ["LayerBorder", "AccentLayerBorder"] {
+            assert_eq!(
+                classify_search_node("Windows.UI.Xaml.Controls.Border", name, &[]),
+                Some(StartTargetKind::SearchTintLayer),
+                "{name} must be collapsed"
+            );
+        }
+        // Taskbar search box.
         assert_eq!(
             classify_search_node(
-                "Windows.UI.Xaml.Controls.Grid",
-                "RootGrid",
-                &[("Windows.UI.Xaml.Controls.Grid", "SearchRootGrid")]
+                "Windows.UI.Xaml.Controls.Border",
+                "TaskbarSearchBackground",
+                &[]
             ),
-            Some(StartTargetKind::SearchRootBackground)
+            Some(StartTargetKind::SearchTaskbarBox)
+        );
+        // Non-border elements with a matching name are not styled.
+        assert_eq!(
+            classify_search_node("Windows.UI.Xaml.Controls.Grid", "AppBorder", &[]),
+            None
         );
         // Search text box stays a SearchInput even though Start calls it SearchBox.
         assert_eq!(

@@ -3731,7 +3731,17 @@ unsafe fn try_composition_liquid_glass_brush(
         Ok(b) => b.into_raw(),
         Err(e) => return Err(("cast<ICompositionBrush>", e.code())),
     };
+    xaml_brush_from_composition(comp_brush_raw, fallback_argb)
+}
 
+/// Wraps a raw composition brush in a `XamlCompositionBrushBase` XAML brush so
+/// it can be assigned to a XAML `Background` dependency property.
+///
+/// Takes ownership of `comp_brush_raw` (released on every failure path).
+unsafe fn xaml_brush_from_composition(
+    comp_brush_raw: *mut c_void,
+    fallback_argb: u32,
+) -> std::result::Result<*mut c_void, (&'static str, HRESULT)> {
     let brush_factory = ro_get_static(
         "Windows.UI.Xaml.Media.XamlCompositionBrushBase",
         &IID_IXAML_COMPOSITION_BRUSH_BASE_FACTORY,
@@ -3809,6 +3819,131 @@ unsafe fn try_composition_liquid_glass_brush(
         com_release(outer as *mut c_void);
     }
     Ok(xaml_brush)
+}
+
+/// Creates a real blur brush backed by the host window's backdrop, tinted with
+/// `tint_argb`, for SearchHost's root borders.
+///
+/// This is the same `XamlCompositionBrushBase` mechanism `liquid_glass_brush`
+/// uses (Gaussian blur over `CreateBackdropBrush`), but without saturation or a
+/// second tint composite, so it is cheap and stable for the search flyout. The
+/// tint is folded into the blur output as a `D2D1_FLOOD` composite, matching
+/// Windhawk's `WindhawkBlur` brush the community guide uses.
+pub(crate) unsafe fn composition_blur_brush(
+    elem_insp: *mut c_void,
+    blur_sigma: f32,
+    tint_argb: u32,
+    fallback_argb: u32,
+) -> std::result::Result<*mut c_void, (&'static str, HRESULT)> {
+    let Some(compositor) = compositor_for_element(elem_insp) else {
+        return Err(("compositor_for_element", E_FAIL));
+    };
+    composition_blur_brush_with_compositor(compositor, blur_sigma, tint_argb, fallback_argb)
+}
+
+/// [`composition_blur_brush`] for callers that already hold the compositor
+/// (the taskbar worker creates one per target to share its effect cache).
+unsafe fn composition_blur_brush_with_compositor(
+    compositor: Compositor,
+    blur_sigma: f32,
+    tint_argb: u32,
+    fallback_argb: u32,
+) -> std::result::Result<*mut c_void, (&'static str, HRESULT)> {
+    let tint_alpha = ((tint_argb >> 24) & 0xFF) as f32 / 255.0;
+    let alpha_q = (tint_alpha * 100.0).round() as u32;
+    let tint_rgb = tint_argb & 0x00FF_FFFF;
+    // Saturation 1.0 (no saturation node) distinguishes this from liquid glass,
+    // whose keys carry the real saturation value.
+    const BLUR_SATURATION_BITS: u32 = 1.0f32.to_bits();
+    let factory_key: EffectFactoryKey = (
+        canonical_iunknown_key(compositor.as_raw()),
+        blur_sigma.to_bits(),
+        BLUR_SATURATION_BITS,
+        tint_rgb,
+        alpha_q,
+    );
+    let cached_factory = UI_STATE.with(|cell| {
+        cell.try_borrow()
+            .ok()
+            .and_then(|s| s.effect_factories.get(&factory_key).cloned())
+    });
+    let factory = if let Some(f) = cached_factory {
+        f
+    } else {
+        let Ok(src_param) = CompositionEffectSourceParameter::Create(&HSTRING::from("Backdrop"))
+        else {
+            return Err(("CompositionEffectSourceParameter::Create", E_FAIL));
+        };
+        let Ok(src_iface) = src_param.cast::<IGraphicsEffectSource>() else {
+            return Err(("cast<IGraphicsEffectSource>", E_NOINTERFACE));
+        };
+        let src_ptr = src_iface.as_raw();
+
+        let (Some(p_sigma), Some(p_opt), Some(p_border)) =
+            (pv_f32(blur_sigma), pv_u32(0), pv_u32(1))
+        else {
+            return Err(("blur PropertyValue", E_FAIL));
+        };
+        let blur_node =
+            D2dEffectNode::create(CLSID_D2D1_GAUSSIAN_BLUR, vec![p_sigma, p_opt, p_border], &[src_ptr]);
+
+        let mut current_node = blur_node;
+        if tint_alpha > 0.001 {
+            let a = tint_alpha;
+            let r = (((tint_rgb >> 16) & 0xFF) as f32 / 255.0) * a;
+            let g = (((tint_rgb >> 8) & 0xFF) as f32 / 255.0) * a;
+            let b = ((tint_rgb & 0xFF) as f32 / 255.0) * a;
+            let Some(p_flood) = pv_f32_array(&[r, g, b, a]) else {
+                com_release(current_node);
+                return Err(("flood PropertyValue", E_FAIL));
+            };
+            let flood_node = D2dEffectNode::create(CLSID_D2D1_FLOOD, vec![p_flood], &[]);
+            let Some(p_mode) = pv_u32(0) else {
+                com_release(flood_node);
+                com_release(current_node);
+                return Err(("composite PropertyValue", E_FAIL));
+            };
+            let comp_node = D2dEffectNode::create(
+                CLSID_D2D1_COMPOSITE,
+                vec![p_mode],
+                &[current_node, flood_node],
+            );
+            com_release(flood_node);
+            com_release(current_node);
+            current_node = comp_node;
+        }
+
+        let comp_effect = IGraphicsEffect::from_raw(current_node);
+        let built = match compositor.CreateEffectFactory(&comp_effect) {
+            Ok(f) => f,
+            Err(e) => return Err(("CreateEffectFactory", e.code())),
+        };
+        UI_STATE.with(|cell| {
+            if let Ok(mut state) = cell.try_borrow_mut() {
+                if state.effect_factories.len() >= 16 {
+                    state.effect_factories.clear();
+                }
+                state.effect_factories.insert(factory_key, built.clone());
+            }
+        });
+        built
+    };
+    let effect_brush = match factory.CreateBrush() {
+        Ok(b) => b,
+        Err(e) => return Err(("CreateEffectFactory::CreateBrush", e.code())),
+    };
+    let backdrop_brush = match compositor.CreateBackdropBrush() {
+        Ok(b) => b,
+        Err(e) => return Err(("CreateBackdropBrush", e.code())),
+    };
+    if let Err(e) = effect_brush.SetSourceParameter(&HSTRING::from("Backdrop"), &backdrop_brush) {
+        return Err(("SetSourceParameter", e.code()));
+    }
+    let comp_brush_raw = match effect_brush.cast::<ICompositionBrush>() {
+        Ok(b) => b.into_raw(),
+        Err(e) => return Err(("cast<ICompositionBrush>", e.code())),
+    };
+    xaml_brush_from_composition(comp_brush_raw, fallback_argb)
 }
 
 static LOGGED_COMPOSITION_FALLBACK: AtomicBool = AtomicBool::new(false);
@@ -5816,6 +5951,22 @@ unsafe fn apply_target_on_ui_thread(ctx: &TapContext, key: usize, cfg: &TapConfi
                         border_corner_radius,
                         radius,
                     );
+                    // Real backdrop blur under the translucent pill, so the
+                    // taskbar search box matches the blurred Search flyout
+                    // instead of showing the raw wallpaper behind a flat fill.
+                    // Best effort: if the compositor is unavailable the tinted
+                    // brush above is the fallback.
+                    if let Some(compositor) = compositor_for_element(target.insp) {
+                        if let Ok(brush) = composition_blur_brush_with_compositor(
+                            compositor,
+                            20.0,
+                            0x2000_0000,
+                            0xCC20_2020,
+                        ) {
+                            let _ = do_set_value(target.do_iface, border_bg, brush);
+                            com_release(brush);
+                        }
+                    }
                     target.tile_modified = true;
                 } else if target.tile_modified {
                     target.orig_bg.restore(target.do_iface, border_bg, false);

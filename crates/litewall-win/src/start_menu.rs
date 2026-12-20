@@ -635,16 +635,32 @@ impl StartHostTapBridge {
     }
 
     /// Asks the in-process TAP worker to exit (unadvise + restore + unload).
-    /// Used on full disable/exit paths; the resident Start Menu worker keeps
-    /// its mapping because it is re-attached without a new injection.
+    ///
+    /// The `seq` bump makes the worker run one last apply with a shutdown
+    /// config, so every brush/visibility it changed is restored before it
+    /// unadvises and lets Windows unload the DLL. Used on full disable/exit
+    /// paths; the resident Start Menu worker keeps its mapping because it is
+    /// re-attached without a new injection.
     fn request_worker_shutdown(&mut self) {
         if let Some(s) = self.shared() {
+            let next_seq = self.seq.wrapping_add(1).max(1);
+            self.seq = next_seq;
             s.enabled.store(0, Ordering::Release);
+            s.hide_recommended.store(0, Ordering::Release);
+            s.hide_all_apps.store(0, Ordering::Release);
+            s.hide_search.store(0, Ordering::Release);
+            s.hide_footer.store(0, Ordering::Release);
+            s.seq.store(next_seq, Ordering::Release);
             s.shutdown.store(1, Ordering::Release);
-            s.seq.fetch_add(1, Ordering::AcqRel);
             if !self.config_event.0.is_null() {
                 unsafe {
                     let _ = SetEvent(self.config_event);
+                }
+            }
+            if s.tap_attached.load(Ordering::Acquire) != 0 {
+                let deadline = Instant::now() + Duration::from_millis(300);
+                while s.tap_attached.load(Ordering::Acquire) != 0 && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(8));
                 }
             }
         }
