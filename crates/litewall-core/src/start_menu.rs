@@ -29,6 +29,9 @@ pub struct StartMenuSettings {
     pub hide_search: bool,
     pub hide_footer: bool,
     pub win11_xaml_tap: bool,
+    /// Also style the Windows 11 Search flyout (`SearchHost.exe`) that takes over
+    /// when the user starts typing after opening Start.
+    pub style_search_host: bool,
 }
 
 impl Default for StartMenuSettings {
@@ -44,6 +47,7 @@ impl Default for StartMenuSettings {
             hide_search: false,
             hide_footer: false,
             win11_xaml_tap: true,
+            style_search_host: true,
         }
     }
 }
@@ -100,7 +104,8 @@ impl StartMenuSettings {
             .set("hide_all_apps", self.hide_all_apps)
             .set("hide_search", self.hide_search)
             .set("hide_footer", self.hide_footer)
-            .set("win11_xaml_tap", self.win11_xaml_tap);
+            .set("win11_xaml_tap", self.win11_xaml_tap)
+            .set("style_search_host", self.style_search_host);
         value
     }
 
@@ -119,6 +124,7 @@ impl StartMenuSettings {
                 "hide_search",
                 "hide_footer",
                 "win11_xaml_tap",
+                "style_search_host",
             ],
         )?;
         if let Some(schema) = value.get("schema").and_then(Json::as_f64) {
@@ -147,6 +153,7 @@ impl StartMenuSettings {
         parse_bool(value, "hide_search", &mut out.hide_search)?;
         parse_bool(value, "hide_footer", &mut out.hide_footer)?;
         parse_bool(value, "win11_xaml_tap", &mut out.win11_xaml_tap)?;
+        parse_bool(value, "style_search_host", &mut out.style_search_host)?;
         Ok(out)
     }
 }
@@ -168,6 +175,7 @@ mod tests {
         assert!(!s.hide_search);
         assert!(!s.hide_footer);
         assert!(s.win11_xaml_tap);
+        assert!(s.style_search_host);
 
         s.style = "prism".into();
         assert_eq!(StartMenuSettings::parse(&s.json()).unwrap().style, "prism");
@@ -184,6 +192,7 @@ mod tests {
         s.size = "wide".into();
         s.hide_search = true;
         s.hide_footer = true;
+        s.style_search_host = false;
 
         let parsed = StartMenuSettings::parse(&s.json()).unwrap();
         assert_eq!(parsed, s);

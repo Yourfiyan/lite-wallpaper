@@ -1,5 +1,8 @@
-//! Windows 11 Start Menu Customizer via in-process XAML Diagnostics TAP
-//! (`LiteWallpaper.TaskbarTap.dll` started with `"start|<map>|<event>"`).
+//! Windows 11 Start Menu + Search flyout Customizer via in-process XAML Diagnostics TAP
+//! (`LiteWallpaper.TaskbarTap.dll` started with `"start|<map>|<event>|<target>"`).
+//! The `start` prefix is shared by both hosts: `StartMenuExperienceHost.exe` and the
+//! `SearchHost.exe` flyout that takes over when the user begins typing. The trailing
+//! `<target>` field tells the TAP which visual tree it was attached to.
 //! Gracefully reports unsupported on Windows 10 (`< 22000`) with zero errors.
 
 use crate::session::windows_build;
@@ -13,8 +16,8 @@ use litewall_core::Json;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use windows::core::{HRESULT, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+use windows::core::{BOOL, HRESULT, PCWSTR};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM};
 use windows::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
 use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows::Win32::System::Diagnostics::ToolHelp::{
@@ -29,10 +32,18 @@ use windows::Win32::System::Threading::{
     CreateEventW, GetCurrentProcessId, OpenEventW, SetEvent, EVENT_MODIFY_STATE,
     SYNCHRONIZATION_SYNCHRONIZE,
 };
-use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, FindWindowW, GetClassNameW, GetWindowThreadProcessId,
+};
 
 const START_TAP_SHARED_MAGIC: u32 = 0x4C57_534D; // 'LWSM'
 const START_TAP_SHARED_VERSION: u32 = 15;
+
+/// Appended to the TAP init data so the in-process worker knows which host tree
+/// it is attached to. Older runtimes sent only `"start|<map>|<event>"`; the TAP
+/// treats a missing field as `menu` so that handshake keeps working.
+pub const START_TAP_TARGET_MENU: &str = "menu";
+pub const START_TAP_TARGET_SEARCH: &str = "search";
 
 #[repr(C)]
 struct StartTapSharedState {
@@ -100,7 +111,62 @@ struct StartTapTelemetry {
     diag_advise_hr: i32,
 }
 
-struct StartMenuTapBridge {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum StartHostKind {
+    /// `StartMenuExperienceHost.exe` (Windows.UI.Core.CoreWindow titled "Start").
+    Menu,
+    /// `SearchHost.exe` (same CoreWindow class, titled "Search").
+    Search,
+}
+
+impl StartHostKind {
+    fn exe_name(self) -> &'static str {
+        match self {
+            Self::Menu => "StartMenuExperienceHost.exe",
+            Self::Search => "SearchHost.exe",
+        }
+    }
+
+    fn core_window_title(self) -> &'static str {
+        match self {
+            Self::Menu => "Start",
+            Self::Search => "Search",
+        }
+    }
+
+    fn tap_target(self) -> &'static str {
+        match self {
+            Self::Menu => START_TAP_TARGET_MENU,
+            Self::Search => START_TAP_TARGET_SEARCH,
+        }
+    }
+
+    /// SearchHost runs inside an AppContainer on recent Windows 11 builds, so
+    /// its shared objects additionally grant ALL APPLICATION PACKAGES.
+    fn app_container_host(self) -> bool {
+        self == Self::Search
+    }
+
+    fn map_prefix(self) -> &'static str {
+        match self {
+            Self::Menu => "LiteWallStartTap",
+            Self::Search => "LiteWallSearchTap",
+        }
+    }
+
+    fn event_prefix(self) -> &'static str {
+        match self {
+            Self::Menu => "LiteWallStartTapEvt",
+            Self::Search => "LiteWallSearchTapEvt",
+        }
+    }
+}
+
+/// Attach slot for one host process. Holds the shared-memory bridge, the
+/// injection state machine, and retry bookkeeping for a single `SearchHost.exe`
+/// or `StartMenuExperienceHost.exe` instance.
+struct StartHostTapBridge {
+    kind: StartHostKind,
     map_handle: HANDLE,
     view: MEMORY_MAPPED_VIEW_ADDRESS,
     config_event: HANDLE,
@@ -118,9 +184,10 @@ struct StartMenuTapBridge {
     last_pushed: Option<StartTapConfigParams>,
 }
 
-impl StartMenuTapBridge {
-    fn new() -> Self {
+impl StartHostTapBridge {
+    fn new(kind: StartHostKind) -> Self {
         Self {
+            kind,
             map_handle: HANDLE::default(),
             view: MEMORY_MAPPED_VIEW_ADDRESS::default(),
             config_event: HANDLE::default(),
@@ -148,11 +215,26 @@ impl StartMenuTapBridge {
         }
     }
 
-    fn current_start_host_pid(&mut self) -> u32 {
+    /// Drops all state tied to a host process that has exited or been replaced.
+    /// Called when SearchHost restarts so the next instance gets a fresh
+    /// mapping, a fresh injection and a clean retry budget.
+    fn detach_host(&mut self) {
+        self.cleanup_ipc();
+        self.host_pid = 0;
+        self.retry_count = 0;
+        self.next_retry_at = None;
+        self.last_snapshot_at = None;
+        if !self.init_active.load(Ordering::Acquire) {
+            self.init_in_flight = false;
+            *self.init_result.lock().unwrap() = None;
+        }
+    }
+
+    fn current_host_pid(&mut self) -> u32 {
         let cls = to_wide("Windows.UI.Core.CoreWindow");
-        let title = to_wide("Start");
-        let hwnd =
-            unsafe { FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR(title.as_ptr())) }.unwrap_or_default();
+        let title = to_wide(self.kind.core_window_title());
+        let hwnd = unsafe { FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR(title.as_ptr())) }
+            .unwrap_or_default();
         if !hwnd.0.is_null() {
             let mut pid = 0u32;
             unsafe {
@@ -188,7 +270,7 @@ impl StartMenuTapBridge {
                         .position(|&c| c == 0)
                         .unwrap_or(entry.szExeFile.len());
                     let name = String::from_utf16_lossy(&entry.szExeFile[..nul]);
-                    if name.eq_ignore_ascii_case("StartMenuExperienceHost.exe") {
+                    if name.eq_ignore_ascii_case(self.kind.exe_name()) {
                         let mut sess = u32::MAX;
                         if ProcessIdToSessionId(entry.th32ProcessID, &mut sess).is_ok()
                             && sess == own_session
@@ -233,7 +315,7 @@ impl StartMenuTapBridge {
             return Some((self.map_name.clone(), self.event_name.clone(), rt_pid));
         }
         self.cleanup_ipc();
-        let sddl_wide = crate::ipc::local_identity().ok().map(|id| id.sddl);
+        let sddl_wide = crate::ipc::tap_object_sddl(self.kind.app_container_host()).ok();
         let mut sd = PSECURITY_DESCRIPTOR::default();
         let mut sa = SECURITY_ATTRIBUTES::default();
         let sa_ptr = if let Some(ref sddl) = sddl_wide {
@@ -257,8 +339,14 @@ impl StartMenuTapBridge {
             None
         };
 
-        let map_name = format!("Local\\LiteWallStartTap-v{START_TAP_SHARED_VERSION}-{host_pid}");
-        let event_name = format!("Local\\LiteWallStartTapEvt-v{START_TAP_SHARED_VERSION}-{host_pid}");
+        let map_name = format!(
+            "Local\\{}-v{START_TAP_SHARED_VERSION}-{host_pid}",
+            self.kind.map_prefix()
+        );
+        let event_name = format!(
+            "Local\\{}-v{START_TAP_SHARED_VERSION}-{host_pid}",
+            self.kind.event_prefix()
+        );
         let map_w = to_wide(&map_name);
         let ev_w = to_wide(&event_name);
 
@@ -272,8 +360,7 @@ impl StartMenuTapBridge {
                 PCWSTR(map_w.as_ptr()),
             )
         };
-        let already_exists =
-            unsafe { windows::Win32::Foundation::GetLastError() }.0 == 183;
+        let already_exists = unsafe { windows::Win32::Foundation::GetLastError() }.0 == 183;
         let Ok(map_handle) = mapped else {
             if !sd.0.is_null() {
                 unsafe {
@@ -337,7 +424,18 @@ impl StartMenuTapBridge {
         Some((map_name, event_name, rt_pid))
     }
 
-    fn sync(&mut self, enable_tap: bool, cfg: &StartTapConfigParams, force: bool) {
+    /// Drives the attach/apply state machine.
+    ///
+    /// `resolved_pid` lets the Search supervisor hand in a PID it already found
+    /// (SearchHost must be enumerated, not looked up by title); `None` makes
+    /// the bridge resolve its own host, which is the Start Menu path.
+    fn sync(
+        &mut self,
+        resolved_pid: Option<u32>,
+        enable_tap: bool,
+        cfg: &StartTapConfigParams,
+        force: bool,
+    ) {
         if windows_build() < 22000 {
             return;
         }
@@ -345,21 +443,26 @@ impl StartMenuTapBridge {
             self.restore_only(0);
             return;
         }
-        let host_pid = self.current_start_host_pid();
+        let host_pid = resolved_pid.unwrap_or_else(|| self.current_host_pid());
         if host_pid == 0 {
-            self.host_pid = 0;
+            if self.host_pid != 0 {
+                // Host exited: release its mapping now so a restarted instance
+                // is attached cleanly instead of inheriting stale state.
+                self.detach_host();
+            }
             return;
+        }
+        if self.host_pid != host_pid {
+            // SearchHost is known to restart; treat a PID change as a full
+            // re-attach and never reuse the previous instance's shared state.
+            self.detach_host();
+            self.host_pid = host_pid;
         }
         let Some(dll_path) = resolve_tap_dll_path() else {
             self.dll_missing = true;
             return;
         };
         self.dll_missing = false;
-        if self.host_pid != host_pid {
-            self.host_pid = host_pid;
-            self.reset_retries();
-            self.cleanup_ipc();
-        }
         let Some((map_name, event_name, rt_pid)) = self.ensure_mapping(host_pid) else {
             return;
         };
@@ -466,12 +569,16 @@ impl StartMenuTapBridge {
             } else {
                 2000
             };
-            let init_data = format!("start|{map_name}|{event_name}");
+            // The target field keeps the Start and Search workers distinguishable
+            // inside the TAP; the Start Menu host value is unchanged.
+            let init_data = format!("start|{map_name}|{event_name}|{}", self.kind.tap_target());
             let slot = Arc::clone(&self.init_result);
             let active_flag = Arc::clone(&self.init_active);
+            // Only the Start Menu host has legacy v1..v14 TAP mappings to retire.
+            let legacy_handoff = self.kind == StartHostKind::Menu;
             active_flag.store(true, Ordering::Release);
             if std::thread::Builder::new()
-                .name("litewall-start-tap-attach".into())
+                .name(format!("litewall-{}-tap-attach", self.kind.exe_name()))
                 .spawn(move || {
                     struct ClearOnDrop(Arc<AtomicBool>);
                     impl Drop for ClearOnDrop {
@@ -480,7 +587,9 @@ impl StartMenuTapBridge {
                         }
                     }
                     let _clear_active = ClearOnDrop(active_flag);
-                    shutdown_legacy_start_taps(host_pid);
+                    if legacy_handoff {
+                        shutdown_legacy_start_taps(host_pid);
+                    }
                     let hr = invoke_initialize_xaml_diagnostics(
                         host_pid,
                         &dll_path,
@@ -523,6 +632,23 @@ impl StartMenuTapBridge {
                 }
             }
         }
+    }
+
+    /// Asks the in-process TAP worker to exit (unadvise + restore + unload).
+    /// Used on full disable/exit paths; the resident Start Menu worker keeps
+    /// its mapping because it is re-attached without a new injection.
+    fn request_worker_shutdown(&mut self) {
+        if let Some(s) = self.shared() {
+            s.enabled.store(0, Ordering::Release);
+            s.shutdown.store(1, Ordering::Release);
+            s.seq.fetch_add(1, Ordering::AcqRel);
+            if !self.config_event.0.is_null() {
+                unsafe {
+                    let _ = SetEvent(self.config_event);
+                }
+            }
+        }
+        self.last_pushed = None;
     }
 
     fn cleanup_ipc(&mut self) {
@@ -624,7 +750,7 @@ impl StartMenuTapBridge {
     }
 }
 
-impl Drop for StartMenuTapBridge {
+impl Drop for StartHostTapBridge {
     fn drop(&mut self) {
         self.restore_only(200);
         self.cleanup_ipc();
@@ -678,10 +804,151 @@ fn shutdown_legacy_start_taps(host_pid: u32) {
     }
 }
 
+// ---------- SearchHost.exe supervisor ----------
+
+/// `FindWindowW` only reports one CoreWindow per title, so SearchHost is
+/// enumerated explicitly. On Windows 11 the flyout is a
+/// `Windows.UI.Core.CoreWindow` titled "Search"; the process check keeps us
+/// from ever touching a third-party window that happens to share the title.
+fn search_host_window_pid() -> u32 {
+    struct Ctx {
+        found_pid: u32,
+    }
+    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut Ctx);
+        if ctx.found_pid != 0 {
+            return BOOL(0);
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return BOOL(1);
+        }
+        let mut class_buf = [0u16; 64];
+        let class_len = GetClassNameW(hwnd, &mut class_buf);
+        if class_len <= 0 {
+            return BOOL(1);
+        }
+        if !String::from_utf16_lossy(&class_buf[..class_len as usize])
+            .eq_ignore_ascii_case("Windows.UI.Core.CoreWindow")
+        {
+            return BOOL(1);
+        }
+        // Verify the owning process really is SearchHost.exe; CoreWindow is a
+        // generic class shared by many shell processes (Start, lock screen...).
+        let mut session_ok = false;
+        let mut own_session = 0u32;
+        let _ = ProcessIdToSessionId(GetCurrentProcessId(), &mut own_session);
+        let mut sess = u32::MAX;
+        if ProcessIdToSessionId(pid, &mut sess).is_ok() && sess == own_session {
+            session_ok = true;
+        }
+        if session_ok && process_name_matches(pid, "SearchHost.exe") {
+            ctx.found_pid = pid;
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+    let mut ctx = Ctx { found_pid: 0 };
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut Ctx as isize));
+    }
+    ctx.found_pid
+}
+
+/// Checks a PID's executable name without opening the process, so it works for
+/// AppContainer hosts we would not otherwise have rights to.
+fn process_name_matches(pid: u32, expected: &str) -> bool {
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return false;
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut matched = false;
+        if Process32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                if entry.th32ProcessID == pid {
+                    let nul = entry
+                        .szExeFile
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.szExeFile.len());
+                    let name = String::from_utf16_lossy(&entry.szExeFile[..nul]);
+                    matched = name.eq_ignore_ascii_case(expected);
+                    break;
+                }
+                if Process32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+        matched
+    }
+}
+
+/// Owns the SearchHost attach slot. Unlike the Start Menu host (which is
+/// long-lived), SearchHost can exit and be replaced at any moment, so this
+/// wrapper re-resolves the process on every poll and tears the slot down as
+/// soon as the attached PID disappears.
+struct SearchHostBridge {
+    bridge: StartHostTapBridge,
+    attached_pid: u32,
+}
+
+impl SearchHostBridge {
+    fn new() -> Self {
+        Self {
+            bridge: StartHostTapBridge::new(StartHostKind::Search),
+            attached_pid: 0,
+        }
+    }
+
+    fn reset_retries(&mut self) {
+        self.bridge.reset_retries();
+    }
+
+    fn sync(&mut self, enable_tap: bool, cfg: &StartTapConfigParams, force: bool) {
+        let live_pid = if enable_tap && windows_build() >= 22000 {
+            search_host_window_pid()
+        } else {
+            0
+        };
+        if self.attached_pid != 0 && self.attached_pid != live_pid {
+            // The instance we were attached to is gone (or Windows replaced it
+            // with a new one). Drop the mapping before touching the new PID so
+            // the TAP never reads a half-reset shared state.
+            self.bridge.detach_host();
+            self.attached_pid = 0;
+        }
+        if live_pid != 0 {
+            self.attached_pid = live_pid;
+        }
+        self.bridge.sync(Some(live_pid), enable_tap, cfg, force);
+    }
+
+    fn restore_only(&mut self, wait_ms: u64) {
+        self.bridge.restore_only(wait_ms);
+    }
+
+    fn telemetry(&self, enable_tap: bool) -> StartTapTelemetry {
+        self.bridge.telemetry(enable_tap)
+    }
+
+    fn request_worker_shutdown(&mut self) {
+        self.bridge.request_worker_shutdown();
+    }
+}
+
 pub struct StartMenuController {
-    tap: StartMenuTapBridge,
+    menu: StartHostTapBridge,
+    search: SearchHostBridge,
     active: bool,
     tap_wanted: bool,
+    search_wanted: bool,
     last_style: String,
     last_size: String,
     last_opacity: u8,
@@ -697,9 +964,11 @@ impl Default for StartMenuController {
 impl StartMenuController {
     pub fn new() -> Self {
         Self {
-            tap: StartMenuTapBridge::new(),
+            menu: StartHostTapBridge::new(StartHostKind::Menu),
+            search: SearchHostBridge::new(),
             active: false,
             tap_wanted: false,
+            search_wanted: false,
             last_style: "clear".into(),
             last_size: "compact".into(),
             last_opacity: 0,
@@ -712,16 +981,18 @@ impl StartMenuController {
     }
 
     pub fn reset_tap_retries(&mut self) {
-        self.tap.reset_retries();
+        self.menu.reset_retries();
+        self.search.reset_retries();
     }
 
     pub fn apply(&mut self, settings: &StartMenuSettings) {
         if !settings.enabled || !settings.win11_xaml_tap || windows_build() < 22000 {
-            if self.active || self.tap_wanted {
+            if self.active || self.tap_wanted || self.search_wanted {
                 self.restore_live();
             }
             self.active = false;
             self.tap_wanted = false;
+            self.search_wanted = false;
             self.last_style = settings.style.clone();
             self.last_size = settings.size.clone();
             self.last_opacity = settings.opacity;
@@ -730,12 +1001,17 @@ impl StartMenuController {
         }
         self.active = true;
         self.tap_wanted = true;
+        self.search_wanted = settings.style_search_host;
         self.last_style = settings.style.clone();
         self.last_size = settings.size.clone();
         self.last_opacity = settings.opacity;
         let force = std::mem::take(&mut self.force_reapply);
         let params = StartTapConfigParams::from_settings(settings);
-        self.tap.sync(true, &params, force);
+        self.menu.sync(None, true, &params, force);
+        // Search styling follows the same toggle, with an optional sub-toggle.
+        // When disabled we push a zeroed config rather than killing the worker so
+        // the resident TAP can restore brushes and stay ready for re-enabling.
+        self.search.sync(self.search_wanted, &params, force);
     }
 
     pub fn restore_live(&mut self) {
@@ -747,17 +1023,59 @@ impl StartMenuController {
     }
 
     fn restore_with_wait(&mut self, wait_ms: u64) {
-        self.tap.restore_only(wait_ms);
+        self.menu.restore_only(wait_ms);
+        // Restoring brushes does not unload the DLL from SearchHost. On a full
+        // disable/exit also tell its worker to shut down so Windows can release
+        // the module; a resident Start Menu worker keeps its mapping because it
+        // is re-attached without a new injection.
+        self.search.restore_only(wait_ms);
+        if wait_ms > 0 {
+            self.search.request_worker_shutdown();
+        }
         self.active = false;
         self.tap_wanted = false;
+        self.search_wanted = false;
         self.force_reapply = false;
         self.last_opacity = 0;
+    }
+
+    /// True while the SearchHost slot is wanted but not yet attached. The
+    /// runtime keeps polling during this window because SearchHost starts
+    /// lazily (and restarts) independently of the Start Menu host.
+    pub fn search_pending(&self) -> bool {
+        if !self.active || !self.search_wanted {
+            return false;
+        }
+        let telem = self.search.telemetry(true);
+        !matches!(telem.status, TapStatus::Attached)
+    }
+
+    /// Aggregated Start + Search state. The menu host is the reported status
+    /// (it is the primary surface) unless only the Search flyout is attached;
+    /// styled surfaces add up across both trees so polling sees progress.
+    fn hosts_summary(&self) -> (StartTapTelemetry, StartTapTelemetry) {
+        let menu = self.menu.telemetry(self.tap_wanted);
+        let search = self.search.telemetry(self.search_wanted);
+        (menu, search)
+    }
+
+    fn primary_status(menu: &StartTapTelemetry, search: &StartTapTelemetry) -> TapStatus {
+        if matches!(menu.status, TapStatus::Attached) {
+            menu.status
+        } else if matches!(search.status, TapStatus::Attached) {
+            search.status
+        } else if matches!(menu.status, TapStatus::Disabled | TapStatus::NotNeeded) {
+            search.status
+        } else {
+            menu.status
+        }
     }
 
     /// Returns a zero-allocation summary signature for the runtime polling loop.
     pub fn status_signature(&self) -> (bool, TapStatus, u32, u8) {
         let build = windows_build();
-        let telem = self.tap.telemetry(self.tap_wanted);
+        let (menu, search) = self.hosts_summary();
+        let styled = menu.styled_surfaces.saturating_add(search.styled_surfaces);
         let style_tag = match self.last_style.as_str() {
             "glass" => 1,
             "prism" | "obsidian" => 2,
@@ -765,17 +1083,30 @@ impl StartMenuController {
         };
         (
             self.active && build >= 22000,
-            telem.status,
-            telem.styled_surfaces,
+            Self::primary_status(&menu, &search),
+            styled,
             style_tag,
         )
     }
 
     pub fn status_json(&self) -> Json {
         let build = windows_build();
-        let telem = self.tap.telemetry(self.tap_wanted);
-        let tap_status = telem.status;
-        let surfaces = telem.styled_surfaces;
+        let (menu_telem, search_telem) = self.hosts_summary();
+        let tap_status = Self::primary_status(&menu_telem, &search_telem);
+        // Mirror `primary_status` exactly so telemetry values (HRESULT, VTC
+        // counters) always describe the same host that produced the status.
+        let telem = if matches!(menu_telem.status, TapStatus::Attached) {
+            &menu_telem
+        } else if matches!(search_telem.status, TapStatus::Attached)
+            || matches!(menu_telem.status, TapStatus::Disabled | TapStatus::NotNeeded)
+        {
+            &search_telem
+        } else {
+            &menu_telem
+        };
+        let surfaces = menu_telem
+            .styled_surfaces
+            .saturating_add(search_telem.styled_surfaces);
         let style_name = match self.last_style.as_str() {
             "glass" => "Glass",
             "prism" | "obsidian" => "Prism",
@@ -828,7 +1159,17 @@ impl StartMenuController {
             .set("vtc_calls", f64::from(telem.vtc_calls))
             .set("vtc_apply_ok", f64::from(telem.vtc_apply_ok))
             .set("diag_advise_hr", f64::from(telem.diag_advise_hr))
-            .set("host_pid", f64::from(self.tap.host_pid))
+            .set("host_pid", f64::from(self.menu.host_pid))
+            .set(
+                "search_enabled",
+                self.search_wanted && self.active && build >= 22000,
+            )
+            .set("search_host_pid", f64::from(self.search.bridge.host_pid))
+            .set("search_tap_status", search_telem.status.as_str())
+            .set(
+                "search_styled_surfaces",
+                f64::from(search_telem.styled_surfaces),
+            )
             .set("status_note", note)
             .set("windows_build", f64::from(build));
         obj
@@ -837,7 +1178,7 @@ impl StartMenuController {
 
 impl Drop for StartMenuController {
     fn drop(&mut self) {
-        if self.active || self.tap_wanted {
+        if self.active || self.tap_wanted || self.search_wanted {
             self.restore();
         }
     }
@@ -859,6 +1200,38 @@ mod tests {
     }
 
     #[test]
+    fn start_and_search_hosts_use_distinct_ipc_names_and_targets() {
+        assert_eq!(StartHostKind::Menu.tap_target(), "menu");
+        assert_eq!(StartHostKind::Search.tap_target(), "search");
+        assert_ne!(
+            StartHostKind::Menu.map_prefix(),
+            StartHostKind::Search.map_prefix()
+        );
+        assert_ne!(
+            StartHostKind::Menu.event_prefix(),
+            StartHostKind::Search.event_prefix()
+        );
+        assert!(!StartHostKind::Menu.app_container_host());
+        assert!(StartHostKind::Search.app_container_host());
+        assert_eq!(StartHostKind::Menu.core_window_title(), "Start");
+        assert_eq!(StartHostKind::Search.core_window_title(), "Search");
+        assert_eq!(StartHostKind::Menu.exe_name(), "StartMenuExperienceHost.exe");
+        assert_eq!(StartHostKind::Search.exe_name(), "SearchHost.exe");
+    }
+
+    #[test]
+    fn search_bridge_detach_clears_history() {
+        let mut b = StartHostTapBridge::new(StartHostKind::Search);
+        b.host_pid = 1234;
+        b.retry_count = 7;
+        b.last_snapshot_at = Some(Instant::now());
+        b.detach_host();
+        assert_eq!(b.host_pid, 0);
+        assert_eq!(b.retry_count, 0);
+        assert!(b.last_snapshot_at.is_none());
+    }
+
+    #[test]
     fn start_menu_controller_status_shape_is_valid() {
         let ctrl = StartMenuController::new();
         let st = ctrl.status_json();
@@ -866,11 +1239,13 @@ mod tests {
         assert!(st.str_field("status_note").is_some());
         assert!(st.str_field("tap_status").is_some());
         assert_eq!(st.num_field("styled_surfaces"), Some(0.0));
+        assert_eq!(st.bool_field("search_enabled"), Some(false));
+        assert_eq!(st.num_field("search_host_pid"), Some(0.0));
     }
 
     #[test]
     fn start_menu_retry_backoff_clears_init_result_without_deadlock() {
-        let mut bridge = StartMenuTapBridge::new();
+        let mut bridge = StartHostTapBridge::new(StartHostKind::Menu);
         *bridge.init_result.lock().unwrap() = Some((
             HRESULT(-2147023728),
             Instant::now() - Duration::from_secs(1),
@@ -888,7 +1263,7 @@ mod tests {
 
     #[test]
     fn start_reset_retries_preserves_inflight_while_attach_thread_active() {
-        let mut bridge = StartMenuTapBridge::new();
+        let mut bridge = StartHostTapBridge::new(StartHostKind::Menu);
         bridge.init_in_flight = true;
         bridge.retry_count = 4;
         bridge.next_retry_at = Some(Instant::now() + Duration::from_secs(1));

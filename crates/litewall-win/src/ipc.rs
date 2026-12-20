@@ -99,6 +99,24 @@ pub fn local_identity() -> Result<Identity> {
     })
 }
 
+/// Security descriptor for the runtime↔TAP shared memory / config event pair.
+///
+/// The interactive user and SYSTEM always get full access. `SearchHost.exe`
+/// runs as a packaged process and on recent Windows 11 builds inside an
+/// AppContainer. Its token carries capability SIDs, and `S-1-15-2-1`
+/// (ALL APPLICATION PACKAGES) is the well-known SID present in every
+/// AppContainer token, so opening the mapping/event from inside SearchHost
+/// succeeds only if that SID is granted. It is added for the Search host only;
+/// the Start Menu host keeps the exact descriptor it has always used.
+pub fn tap_object_sddl(app_container_host: bool) -> Result<Vec<u16>> {
+    let sid = sid_string()?;
+    let mut sddl = format!("D:P(A;;GA;;;{sid})(A;;GA;;;SY)");
+    if app_container_host {
+        sddl.push_str("(A;;GA;;;S-1-15-2-1)");
+    }
+    Ok(to_wide(&sddl))
+}
+
 fn reset_overlapped(overlapped: &mut OVERLAPPED, event: HANDLE) {
     *overlapped = OVERLAPPED {
         hEvent: event,
@@ -582,5 +600,36 @@ impl Drop for PipeServer {
             }
             let _ = unsafe { DisconnectNamedPipe(self.pipe.get()) };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tap_object_sddl;
+
+    fn sddl_text(raw: &[u16]) -> String {
+        String::from_utf16_lossy(&raw[..raw.iter().position(|&c| c == 0).unwrap_or(raw.len())])
+    }
+
+    fn sddl_suffix(host: bool) -> Option<String> {
+        // `tap_object_sddl` needs the process user SID; skip when unavailable.
+        let raw = tap_object_sddl(host).ok()?;
+        let text = sddl_text(&raw);
+        text.strip_prefix("D:P(A;;GA;;;")
+            .and_then(|rest| rest.split_once(")(A;;GA;;;SY)"))
+            .map(|(sid, tail)| format!("{sid}{tail}"))
+    }
+
+    #[test]
+    fn app_container_sddl_only_adds_package_sid_for_search_host() {
+        let Some(menu) = sddl_suffix(false) else {
+            return;
+        };
+        let Some(search) = sddl_suffix(true) else {
+            return;
+        };
+        assert!(menu.starts_with("S-1-5-"));
+        assert!(!menu.contains("S-1-15-2-1"));
+        assert_eq!(search, format!("{menu}(A;;GA;;;S-1-15-2-1)"));
     }
 }

@@ -1,6 +1,8 @@
-//! In-process Windows 11 Start Menu XAML Diagnostics TAP styler.
-//! Loaded inside `StartMenuExperienceHost.exe` via `InitializeXamlDiagnosticsEx`
-//! with `init_data = "start|<map_name>|<event_name>"`.
+//! In-process Windows 11 Start Menu / Search flyout XAML Diagnostics TAP styler.
+//! Loaded inside `StartMenuExperienceHost.exe` or `SearchHost.exe` via
+//! `InitializeXamlDiagnosticsEx` with `init_data = "start|<map>|<event>|<target>"`.
+//! The `<target>` field (`menu` / `search`) selects host-specific classification
+//! tweaks but both trees share the same tint/opacity pipeline.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -31,10 +33,11 @@ use windows::UI::Core::{CoreDispatcher, CoreDispatcherPriority, DispatchedHandle
 use crate::{
     borrowed_bstr_string, boxed_double, canonical_iunknown_key, com_add_ref, com_qi, com_release,
     do_get_value, do_set_value, fe_get_actual_size, fe_get_name, glass_fallback_argb,
-    insp_get_class_name, is_ui_element, liquid_glass_brush, liquid_rim_brush, parse_init_data,
-    prismatic_rim_brush, resolve_handle_for_inspectable, ro_get_static, set_boxed_thickness_dp,
-    set_brush_dp, set_corner_radius_dp, set_solid_brush_dp, set_type_matched_brush_dp, solid_brush,
-    static_get_dp, ui_is_visible, vth_get_child, vth_get_children_count, vth_get_parent, wide_z,
+    insp_get_class_name, is_ui_element, liquid_glass_brush, liquid_rim_brush,
+    parse_init_data_target, prismatic_rim_brush, resolve_handle_for_inspectable, ro_get_static,
+    set_boxed_thickness_dp, set_brush_dp, set_corner_radius_dp, set_solid_brush_dp,
+    set_type_matched_brush_dp, solid_brush, static_get_dp, ui_is_visible, vth_get_child,
+    vth_get_children_count, vth_get_parent, wide_z,
     xaml_reader_load, BstrGuard, HandleGuard, IDependencyObject2Vtbl, IDependencyObjectVtbl,
     IDependencyPropertyChangedCallbackVtbl, IUnknownVtbl, IVisualTreeServiceCallback2Vtbl,
     IVisualTreeServiceVtbl, IXamlDiagnosticsVtbl, MappingViewGuard, ParentChildRelation,
@@ -204,19 +207,24 @@ pub(crate) fn compute_safe_start_dims(
 }
 
 unsafe fn find_own_start_core_window() -> Option<HWND> {
+    // StartMenuExperienceHost titles its CoreWindow "Start"; SearchHost uses
+    // "Search". Try both and only accept the window owned by this process.
     let cls = wide_z("Windows.UI.Core.CoreWindow");
-    let title = wide_z("Start");
-    let hwnd = FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR(title.as_ptr())).ok()?;
-    if hwnd.0.is_null() {
-        return None;
+    for title in ["Start", "Search"] {
+        let title = wide_z(title);
+        let Ok(hwnd) = FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR(title.as_ptr())) else {
+            continue;
+        };
+        if hwnd.0.is_null() {
+            continue;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == GetCurrentProcessId() {
+            return Some(hwnd);
+        }
     }
-    let mut pid = 0u32;
-    GetWindowThreadProcessId(hwnd, Some(&mut pid));
-    if pid == GetCurrentProcessId() {
-        Some(hwnd)
-    } else {
-        None
-    }
+    None
 }
 
 unsafe fn monitor_work_area_dips() -> Option<(f64, f64)> {
@@ -557,6 +565,9 @@ struct StartTapContext {
     registry: Arc<Mutex<StartTreeRegistry>>,
     tree_dump_budget: AtomicU32,
     header_dump_budget: AtomicU32,
+    /// Which shell process this TAP is attached to. Fixed for the worker's
+    /// lifetime; a SearchHost restart creates a brand-new worker instance.
+    host: StartHost,
 }
 
 impl StartTapContext {
@@ -714,6 +725,33 @@ pub(crate) enum StartTargetKind {
     AllAppsSection,
     FooterSection,
     FooterFrame,
+    /// Opaque root brush/container of the Search flyout (XAML root or WebView2
+    /// host background) that would otherwise paint over the tinted surface.
+    SearchRootBackground,
+    /// The Search results list / content presenter background.
+    SearchResultsSurface,
+    /// A text input (AutoSuggestBox / TextBox) inside the Search flyout.
+    SearchInput,
+}
+
+/// Which shell host this TAP instance was injected into.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum StartHost {
+    Menu,
+    Search,
+}
+
+impl StartHost {
+    pub(crate) fn from_init_target(target: Option<&str>) -> Self {
+        match target {
+            Some(t) if t.eq_ignore_ascii_case("search") => Self::Search,
+            _ => Self::Menu,
+        }
+    }
+
+    fn is_search(self) -> bool {
+        self == Self::Search
+    }
 }
 
 fn is_pinned_container_name(name: &str) -> bool {
@@ -905,11 +943,131 @@ pub(crate) fn classify_start_node(
     None
 }
 
-#[derive(Default)]
+fn name_looks_like_search_root(name: &str, elem_type: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    let t = elem_type.to_ascii_lowercase();
+    n.contains("searchroot")
+        || n.contains("searchbox")
+        || n.contains("querybox")
+        || n.contains("searchcontent")
+        || n.contains("searchresults")
+        || n.contains("resultslist")
+        || n.contains("webview")
+        || n.contains("contentisland")
+        || n.contains("xamlisland")
+        || t.contains("searchbox")
+        || t.contains("contentisland")
+        || t.contains("webview2")
+}
+
+/// Search flyout classifier. SearchHost's tree is much smaller than Start's and
+/// differs between builds (the results area is partly a WebView2/ContentIsland
+/// on 24H2+), so matching is name-based with type fallbacks instead of relying
+/// on a fixed layout. Anything not matched here is left alone.
+pub(crate) fn classify_search_node(
+    elem_type: &str,
+    elem_name: &str,
+    parent_chain: &[(&str, &str)],
+) -> Option<StartTargetKind> {
+    let under_search_root = parent_chain
+        .iter()
+        .any(|&(pt, pn)| name_looks_like_search_root(pn, pt));
+    // Never steal nodes the shared Start classifier already knows how to style:
+    // the acrylic surface is the tint layer and the search pill has its own
+    // brush treatment. Clearing them here would flatten the flyout.
+    if elem_name == "AcrylicBorder"
+        || elem_name == "AcrylicOverlay"
+        || elem_name == "SearchBoxToggleButton"
+        || elem_type.ends_with("SearchBoxToggleButton")
+        || elem_name == "SearchBoxContentGrid"
+    {
+        return None;
+    }
+    let is_border = elem_type.ends_with("Border");
+    let is_grid = elem_type.ends_with("Grid") || elem_type.ends_with("Panel");
+    let is_content_presenter = elem_type.ends_with("ContentPresenter")
+        || elem_type.ends_with("ContentControl")
+        || elem_type.ends_with("ScrollViewer")
+        || elem_type.ends_with("ListView")
+        || elem_type.ends_with("GridView");
+
+    // Text input: AutoSuggestBox contains a TextBox; style both so the caret
+    // and placeholder stay readable over the tinted surface.
+    if elem_type.ends_with("AutoSuggestBox")
+        || elem_type.ends_with("TextBox")
+        || elem_name.eq_ignore_ascii_case("SearchTextBox")
+        || elem_name.eq_ignore_ascii_case("QueryTextBox")
+    {
+        return Some(StartTargetKind::SearchInput);
+    }
+
+    // The opaque root of the flyout: a named root container, the window root
+    // grid, or any border/grid directly under the ContentIsland/WebView2 host.
+    let root_names = [
+        "RootGrid",
+        "SearchRootGrid",
+        "SearchRoot",
+        "RootBorder",
+        "SearchBackground",
+        "BackgroundGrid",
+        "MainGrid",
+        "ContentRoot",
+    ];
+    if (is_border || is_grid)
+        && (root_names.contains(&elem_name) || (under_search_root && parent_chain.len() <= 2))
+    {
+        return Some(StartTargetKind::SearchRootBackground);
+    }
+
+    // Results area: the list/presenter that hosts suggestions or results.
+    if is_content_presenter
+        && (under_search_root
+            || elem_name.to_ascii_lowercase().contains("result")
+            || elem_name.to_ascii_lowercase().contains("suggestion"))
+    {
+        return Some(StartTargetKind::SearchResultsSurface);
+    }
+    if (is_border || is_grid)
+        && (elem_name.eq_ignore_ascii_case("ResultsHost")
+            || elem_name.eq_ignore_ascii_case("SearchResultsGrid")
+            || elem_name.eq_ignore_ascii_case("SuggestionsList")
+            || elem_name.eq_ignore_ascii_case("ResultsListView"))
+    {
+        return Some(StartTargetKind::SearchResultsSurface);
+    }
+    None
+}
+
+pub(crate) fn classify_start_host_node(
+    host: StartHost,
+    elem_type: &str,
+    elem_name: &str,
+    parent_chain: &[(&str, &str)],
+) -> Option<StartTargetKind> {
+    if host.is_search() {
+        classify_search_node(elem_type, elem_name, parent_chain)
+            .or_else(|| classify_start_node(elem_type, elem_name, parent_chain))
+    } else {
+        classify_start_node(elem_type, elem_name, parent_chain)
+    }
+}
+
 struct StartTreeRegistry {
     parents: HashMap<u64, u64>,
     descriptors: HashMap<u64, (String, String)>,
     targets: HashMap<u64, StartTargetKind>,
+    host: StartHost,
+}
+
+impl Default for StartTreeRegistry {
+    fn default() -> Self {
+        Self {
+            parents: HashMap::new(),
+            descriptors: HashMap::new(),
+            targets: HashMap::new(),
+            host: StartHost::Menu,
+        }
+    }
 }
 
 impl StartTreeRegistry {
@@ -948,7 +1106,7 @@ impl StartTreeRegistry {
             .iter()
             .map(|(t, n)| (t.as_str(), n.as_str()))
             .collect();
-        let kind = classify_start_node(elem_type, elem_name, &refs)?;
+        let kind = classify_start_host_node(self.host, elem_type, elem_name, &refs)?;
         self.targets.insert(handle, kind);
         Some(kind)
     }
@@ -1447,6 +1605,7 @@ struct StartTrackedTarget {
     do2_iface: *mut c_void,
     cb_tokens: Vec<(*mut c_void, i64)>,
     orig_bg: PropSnapshot,
+    orig_ctrl_bg: PropSnapshot,
     orig_border_brush: PropSnapshot,
     orig_border_thickness: PropSnapshot,
     orig_corner_radius: PropSnapshot,
@@ -1584,6 +1743,7 @@ unsafe fn register_start_target_on_ui_thread(
         do2_iface,
         cb_tokens: Vec::new(),
         orig_bg: PropSnapshot::default(),
+        orig_ctrl_bg: PropSnapshot::default(),
         orig_border_brush: PropSnapshot::default(),
         orig_border_thickness: PropSnapshot::default(),
         orig_corner_radius: PropSnapshot::default(),
@@ -2049,6 +2209,40 @@ unsafe fn apply_target_on_ui_thread(
                     .orig_margin
                     .ensure_captured(target.do_iface, props.fe_margin, unset);
             }
+            StartTargetKind::SearchRootBackground | StartTargetKind::SearchResultsSurface => {
+                // Search containers expose their opaque background through
+                // different DPs depending on whether the node is a Border, a
+                // Grid/Panel or a Control. Capture every candidate so the
+                // apply step can clear whichever one this build actually uses
+                // and restore it exactly afterwards.
+                target
+                    .orig_bg
+                    .ensure_captured(target.do_iface, props.panel_bg, unset);
+                target
+                    .orig_border_brush
+                    .ensure_captured(target.do_iface, props.border_bg, unset);
+                target
+                    .orig_opacity
+                    .ensure_captured(target.do_iface, props.ui_opacity, unset);
+                target
+                    .orig_ctrl_bg
+                    .ensure_captured(target.do_iface, props.ctrl_bg, unset);
+            }
+            StartTargetKind::SearchInput => {
+                target
+                    .orig_ctrl_bg
+                    .ensure_captured(target.do_iface, props.ctrl_bg, unset);
+                target.orig_border_brush.ensure_captured(
+                    target.do_iface,
+                    props.ctrl_border_brush,
+                    unset,
+                );
+                target.orig_border_thickness.ensure_captured(
+                    target.do_iface,
+                    props.ctrl_border_thickness,
+                    unset,
+                );
+            }
         }
 
         if target.cb_tokens.is_empty() && !target.do2_iface.is_null() {
@@ -2093,6 +2287,13 @@ unsafe fn apply_target_on_ui_thread(
                 | StartTargetKind::AllAppsSection
                 | StartTargetKind::FooterSection => watch(props.ui_visibility, PROP_VISIBILITY),
                 StartTargetKind::FooterFrame => watch(props.panel_bg, PROP_PANEL_BG),
+                StartTargetKind::SearchRootBackground | StartTargetKind::SearchResultsSurface => {
+                    // SearchHost re-creates its content on every query, so the
+                    // opaque background is re-applied whenever XAML sets it.
+                    watch(props.panel_bg, PROP_PANEL_BG);
+                    watch(props.border_bg, PROP_BORDER_BG);
+                }
+                StartTargetKind::SearchInput => watch(props.ctrl_bg, PROP_CTRL_BG),
                 StartTargetKind::DropShadow | StartTargetKind::SizingFrame => {}
             }
         }
@@ -2814,6 +3015,97 @@ unsafe fn apply_target_on_ui_thread(
                     target.bg_modified = false;
                 }
             }
+            StartTargetKind::SearchRootBackground | StartTargetKind::SearchResultsSurface => {
+                if active {
+                    // Windows 11 Search paints an opaque root background (a
+                    // solid brush on the XAML root, and on 24H2+ a solid
+                    // ContentIsland/WebView2 backdrop). Make every candidate
+                    // fully transparent instead of swapping in a tinted brush:
+                    // the tint is drawn by the Start-style surface targets and
+                    // a second opaque layer here would double-darken results.
+                    // Alpha 0 keeps the brush object type intact so the Visual
+                    // StateManager ColorAnimations do not throw 0x800F1000.
+                    if !props.panel_bg.is_null() {
+                        let _ = set_type_matched_brush_dp(
+                            target.do_iface,
+                            props.panel_bg,
+                            &target.orig_bg,
+                            0x0000_0000,
+                            true,
+                        );
+                    }
+                    if !props.border_bg.is_null() {
+                        let _ = set_type_matched_brush_dp(
+                            target.do_iface,
+                            props.border_bg,
+                            &target.orig_border_brush,
+                            0x0000_0000,
+                            true,
+                        );
+                    }
+                    if !props.ctrl_bg.is_null() {
+                        let _ = set_type_matched_brush_dp(
+                            target.do_iface,
+                            props.ctrl_bg,
+                            &target.orig_ctrl_bg,
+                            0x0000_0000,
+                            true,
+                        );
+                    }
+                    target.bg_modified = true;
+                } else if target.bg_modified {
+                    target.orig_bg.restore(target.do_iface, props.panel_bg, false);
+                    target
+                        .orig_border_brush
+                        .restore(target.do_iface, props.border_bg, false);
+                    target
+                        .orig_ctrl_bg
+                        .restore(target.do_iface, props.ctrl_bg, false);
+                    target.bg_modified = false;
+                }
+            }
+            StartTargetKind::SearchInput => {
+                if active && !props.ctrl_bg.is_null() {
+                    // Keep the text box legible on top of the tint: a faint
+                    // translucent fill plus a subtle rim, preserving the
+                    // original brush class.
+                    let fill = match cfg.style {
+                        STYLE_PRISM => 0x2E0D_1A2E,
+                        STYLE_GLASS => 0x1EDC_E6F2,
+                        _ => 0x2814_1B28,
+                    };
+                    let _ = set_type_matched_brush_dp(
+                        target.do_iface,
+                        props.ctrl_bg,
+                        &target.orig_ctrl_bg,
+                        fill,
+                        true,
+                    );
+                    let _ = set_type_matched_brush_dp(
+                        target.do_iface,
+                        props.ctrl_border_brush,
+                        &target.orig_border_brush,
+                        0x40FF_FFFF,
+                        true,
+                    );
+                    target.bg_modified = true;
+                } else if target.bg_modified {
+                    target
+                        .orig_ctrl_bg
+                        .restore(target.do_iface, props.ctrl_bg, false);
+                    target.orig_border_brush.restore(
+                        target.do_iface,
+                        props.ctrl_border_brush,
+                        false,
+                    );
+                    target.orig_border_thickness.restore(
+                        target.do_iface,
+                        props.ctrl_border_thickness,
+                        false,
+                    );
+                    target.bg_modified = false;
+                }
+            }
         }
     }
 
@@ -3014,7 +3306,7 @@ unsafe fn walk_subtree_for_start_targets(
                 .iter()
                 .map(|(t, n)| (t.as_str(), n.as_str()))
                 .collect();
-            if let Some(kind) = classify_start_node(&node_type, &node_name, &refs) {
+            if let Some(kind) = classify_start_host_node(ctx.host, &node_type, &node_name, &refs) {
                 if let Some(k) =
                     register_start_target_on_ui_thread(ctx, handle, insp, kind, &node_name)
                 {
@@ -3139,6 +3431,11 @@ unsafe extern "system" fn stc_on_visual_tree_change(
         let matched = reg.record_add(relation.parent, element.handle, &elem_type, &elem_name);
         let is_window =
             elem_type == "Windows.UI.Xaml.Window" || elem_type.ends_with(".Window");
+        let search_root_name = cb.ctx.host.is_search()
+            && (elem_name.to_ascii_lowercase().contains("searchroot")
+                || elem_name.eq_ignore_ascii_case("RootGrid")
+                || elem_type.ends_with("ContentIsland")
+                || elem_type.ends_with("DesktopChildSiteBridge"));
         let want_subtree = !is_window
             && (elem_type.ends_with("StartSizingFrame")
                 || elem_type.ends_with("StartBlendedFlexFrame")
@@ -3146,7 +3443,8 @@ unsafe extern "system" fn stc_on_visual_tree_change(
                 || elem_name == "TopLevelHeader"
                 || elem_name == "AllAppsGrid"
                 || elem_name == "AppsList"
-                || elem_name == "AllAppsPane");
+                || elem_name == "AllAppsPane"
+                || search_root_name);
         drop(reg);
 
         let noisy_item = elem_type.ends_with("GridViewItem")
@@ -3385,12 +3683,15 @@ pub(crate) fn run_start_tap_worker(
 
     unsafe {
         (|| {
-            let Some((map_name, event_name)) = parse_init_data(&init_data) else {
+            let Some((map_name, event_name, target)) = parse_init_data_target(&init_data) else {
                 diag_start_log("StartWorker: invalid init_data");
                 com_release(diag);
                 com_release(vts);
                 return;
             };
+            // Missing target == pre-Search runtime: this is the Start Menu host.
+            let host = StartHost::from_init_target(target.as_deref());
+            diag_start_log(&format!("StartWorker: host={host:?}"));
             let map_w = wide_z(&map_name);
             let Ok(map_handle) =
                 OpenFileMappingW(FILE_MAP_ALL_ACCESS.0, false, PCWSTR(map_w.as_ptr()))
@@ -3453,9 +3754,13 @@ pub(crate) fn run_start_tap_worker(
                 surface_keys: Mutex::new(HashSet::new()),
                 dispatcher_queues: Mutex::new(HashMap::new()),
                 core_dispatchers: Mutex::new(HashMap::new()),
-                registry: Arc::new(Mutex::new(StartTreeRegistry::default())),
+                registry: Arc::new(Mutex::new(StartTreeRegistry {
+                    host,
+                    ..StartTreeRegistry::default()
+                })),
                 tree_dump_budget: AtomicU32::new(80),
                 header_dump_budget: AtomicU32::new(32),
+                host,
             });
 
             *active_start_context().lock().unwrap() = Some(Arc::clone(&ctx));
@@ -3588,6 +3893,87 @@ mod tests {
         assert_eq!(std::mem::size_of::<StartTapSharedState>(), 128);
         assert_eq!(START_TAP_SHARED_MAGIC, 0x4C57_534D);
         assert_eq!(START_TAP_SHARED_VERSION, 15);
+    }
+
+    #[test]
+    fn host_parses_from_init_target_with_menu_default() {
+        assert_eq!(StartHost::from_init_target(None), StartHost::Menu);
+        assert_eq!(StartHost::from_init_target(Some("menu")), StartHost::Menu);
+        assert_eq!(
+            StartHost::from_init_target(Some("SEARCH")),
+            StartHost::Search
+        );
+        assert_eq!(StartHost::from_init_target(Some("bogus")), StartHost::Menu);
+    }
+
+    #[test]
+    fn search_root_and_input_classify_without_colliding_with_start_nodes() {
+        // Opaque Search root directly under the window content island.
+        assert_eq!(
+            classify_search_node(
+                "Windows.UI.Xaml.Controls.Grid",
+                "RootGrid",
+                &[("Windows.UI.Xaml.Controls.Grid", "SearchRootGrid")]
+            ),
+            Some(StartTargetKind::SearchRootBackground)
+        );
+        // Search text box stays a SearchInput even though Start calls it SearchBox.
+        assert_eq!(
+            classify_search_node(
+                "Windows.UI.Xaml.Controls.AutoSuggestBox",
+                "SearchTextBox",
+                &[]
+            ),
+            Some(StartTargetKind::SearchInput)
+        );
+        // The tint layer and the search pill stay owned by the Start classifier.
+        assert_eq!(
+            classify_search_node(
+                "Windows.UI.Xaml.Controls.Border",
+                "AcrylicBorder",
+                &[("Windows.UI.Xaml.Controls.Grid", "SearchRootGrid")]
+            ),
+            None
+        );
+        // Results list.
+        assert_eq!(
+            classify_search_node(
+                "Windows.UI.Xaml.Controls.ListView",
+                "ResultsListView",
+                &[("Windows.UI.Xaml.Controls.Grid", "SearchRootGrid")]
+            ),
+            Some(StartTargetKind::SearchResultsSurface)
+        );
+        // Unrelated node stays untouched.
+        assert_eq!(
+            classify_search_node(
+                "Windows.UI.Xaml.Controls.TextBlock",
+                "SomethingElse",
+                &[]
+            ),
+            None
+        );
+        // Menu host never classifies a Search-only node by name alone.
+        assert_eq!(
+            classify_start_host_node(
+                StartHost::Menu,
+                "Windows.UI.Xaml.Controls.TextBlock",
+                "SearchRootGrid",
+                &[]
+            ),
+            None
+        );
+        // The Search host still falls back to the shared Start classifier, so a
+        // node that only makes sense in Start (e.g. AcrylicBorder) keeps working.
+        assert_eq!(
+            classify_start_host_node(
+                StartHost::Search,
+                "Windows.UI.Xaml.Controls.Border",
+                "AcrylicBorder",
+                &[]
+            ),
+            Some(StartTargetKind::MainSurface)
+        );
     }
 
     #[test]

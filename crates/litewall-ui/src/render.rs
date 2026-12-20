@@ -1368,7 +1368,9 @@ pub fn content(c: &mut Canvas, s: &Scene, v: &View, right: bool) {
                 "SURFACE & OPACITY",
                 Rect::new(pad + 12.0, 144.0, card_iw, 12.0),
             );
-            sunlit_card_r(c, Rect::new(0.0, 302.0, card_w, 208.0), "", 14.0);
+            // Card 3 ends at the Start Menu tab's center_height (508) so it can
+            // never overflow the center pane at the 1100x660 minimum window.
+            sunlit_card_r(c, Rect::new(0.0, 302.0, card_w, 206.0), "", 14.0);
             eyebrow(
                 c,
                 "LAYOUT & SECTIONS",
@@ -1376,9 +1378,9 @@ pub fn content(c: &mut Canvas, s: &Scene, v: &View, right: bool) {
             );
             c.line(
                 pad + 12.0,
-                436.0,
+                448.0,
                 pad + 12.0 + card_iw,
-                436.0,
+                448.0,
                 LINE_SOFT,
                 1.0,
             );

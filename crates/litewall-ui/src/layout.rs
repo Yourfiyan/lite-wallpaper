@@ -410,7 +410,9 @@ pub fn layout(width: f32, height: f32, page: i32, inspector_tab: i32) -> Scene {
             put(468, Pane::Center, pad + 12.0, 232.0, card_iw, 18.0);
             put(469, Pane::Center, pad + 12.0, 254.0, card_iw, 24.0);
 
-            // Card 3: Layout & sections (302..510)
+            // Card 3: Layout & sections. Rows are tightened by 4 DIPs from the
+            // original spacing so the Search flyout sub-toggle (479) fits while
+            // the whole card still fits the center pane at the 1100x660 minimum.
             let sm_size_w = (card_iw - 12.0) / 3.0;
             for index in 0..3 {
                 put(
@@ -419,30 +421,31 @@ pub fn layout(width: f32, height: f32, page: i32, inspector_tab: i32) -> Scene {
                     pad + 12.0 + index as f32 * (sm_size_w + 6.0),
                     332.0,
                     sm_size_w,
-                    28.0,
+                    26.0,
                 );
             }
-            put(473, Pane::Center, pad + 12.0, 368.0, card_half, 26.0);
+            put(473, Pane::Center, pad + 12.0, 364.0, card_half, 24.0);
             put(
                 474,
                 Pane::Center,
                 pad + 12.0 + card_half + 10.0,
-                368.0,
+                364.0,
                 card_half,
-                26.0,
+                24.0,
             );
-            put(475, Pane::Center, pad + 12.0, 402.0, card_half, 26.0);
+            put(475, Pane::Center, pad + 12.0, 394.0, card_half, 24.0);
             put(
                 476,
                 Pane::Center,
                 pad + 12.0 + card_half + 10.0,
-                402.0,
+                394.0,
                 card_half,
-                26.0,
+                24.0,
             );
-            put(477, Pane::Center, pad + 12.0, 446.0, card_iw, 18.0);
-            put(478, Pane::Center, pad + 12.0, 468.0, card_iw, 24.0);
-            scene.center_height = 510.0;
+            put(479, Pane::Center, pad + 12.0, 424.0, card_iw, 24.0);
+            put(477, Pane::Center, pad + 12.0, 456.0, card_iw, 16.0);
+            put(478, Pane::Center, pad + 12.0, 476.0, card_iw, 22.0);
+            scene.center_height = 508.0;
         } else if inspector_tab == DESKTOP_TAB_STATS {
             // Card 1: Live Stats enable + reset + live readout (48..126)
             put(481, Pane::Center, pad + 12.0, 78.0, iw - 122.0, 26.0);

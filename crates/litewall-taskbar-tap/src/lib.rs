@@ -6440,6 +6440,11 @@ unsafe extern "system" fn tap_set_site(this: *mut c_void, p_unk_site: *mut c_voi
         start_menu::diag_start_log(&format!(
             "SetSite: init_data='{init_data}' gen={start_gen}"
         ));
+        // SearchHost restarts often; log which tree this instance is for so the
+        // diag log makes a restart/re-attach sequence obvious.
+        if init_data.ends_with("|search") {
+            start_menu::diag_start_log("SetSite: SearchHost.exe target (search flyout)");
+        }
     } else {
         taskbar_gen = next_taskbar_generation();
         wake_active_worker();
@@ -7106,13 +7111,28 @@ impl Drop for MappingViewGuard {
 }
 
 pub(crate) fn parse_init_data(raw: &str) -> Option<(String, String)> {
+    parse_init_data_target(raw).map(|(map, ev, _)| (map, ev))
+}
+
+/// Splits `"<map>|<event>[|<target>]"` into its parts.
+///
+/// The optional third field identifies the XAML host the TAP was attached to
+/// (`menu` for StartMenuExperienceHost, `search` for SearchHost). It is
+/// optional because a runtime from before the Search support only sends two
+/// fields; a missing target is treated as the Start Menu by the caller.
+pub(crate) fn parse_init_data_target(raw: &str) -> Option<(String, String, Option<String>)> {
     let mut parts = raw.split('|');
     let map = parts.next()?.trim();
     let ev = parts.next()?.trim();
     if map.is_empty() || ev.is_empty() {
         return None;
     }
-    Some((map.to_string(), ev.to_string()))
+    let target = parts
+        .next()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_string);
+    Some((map.to_string(), ev.to_string(), target))
 }
 
 unsafe fn dispatch_apply_to_all_ui_threads_sync(ctx: &Arc<TapContext>, wait_ms: u32) {
@@ -7859,6 +7879,31 @@ mod tests {
         );
 
         assert_eq!(reg.targets.len(), 10);
+    }
+
+    #[test]
+    fn init_data_target_is_optional_and_backward_compatible() {
+        // Legacy runtime handshake (no target field) keeps parsing.
+        assert_eq!(
+            parse_init_data_target("Local\\LiteWallStartTap-v15-42|Local\\LiteWallStartTapEvt-v15-42"),
+            Some((
+                "Local\\LiteWallStartTap-v15-42".to_string(),
+                "Local\\LiteWallStartTapEvt-v15-42".to_string(),
+                None
+            ))
+        );
+        // Search handshake carries the target.
+        assert_eq!(
+            parse_init_data_target("m|e|search"),
+            Some(("m".to_string(), "e".to_string(), Some("search".to_string())))
+        );
+        // Empty target is treated as absent rather than as an empty host name.
+        assert_eq!(
+            parse_init_data_target("m|e|"),
+            Some(("m".to_string(), "e".to_string(), None))
+        );
+        assert_eq!(parse_init_data_target("|e"), None);
+        assert_eq!(parse_init_data("m|e|menu"), Some(("m".to_string(), "e".to_string())));
     }
 
     #[test]

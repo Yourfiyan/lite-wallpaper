@@ -947,7 +947,12 @@ impl Controller {
         self.start_menu.apply(&self.start_menu_settings);
         self.start_menu_last_eval = Some(Instant::now());
         let sig = self.start_menu.status_signature();
-        if sig.2 > 0 || !self.start_menu_settings.enabled {
+        // SearchHost may be started/restarted long after the Start host was
+        // styled, so keep the recheck window alive while Search styling is
+        // requested even if Start already reports styled surfaces.
+        let search_pending = self.start_menu_settings.style_search_host
+            && self.start_menu.search_pending();
+        if (sig.2 > 0 && !search_pending) || !self.start_menu_settings.enabled {
             self.start_menu_recheck_until = None;
         }
         if sig != self.start_menu_status_sig {
@@ -5962,6 +5967,26 @@ impl Controller {
             && event == litewall_win::event_hooks::EVENT_SYSTEM_FOREGROUND
         {
             self.start_menu_dirty = true;
+        }
+        // SearchHost.exe is frequently restarted by Windows and its flyout is
+        // recreated on demand. A create/show of its CoreWindow must re-run the
+        // Start Menu sync promptly so the fresh instance is attached instead of
+        // waiting for the next poll tick.
+        if self.start_menu_settings.enabled
+            && self.start_menu_settings.style_search_host
+            && matches!(
+                event,
+                litewall_win::event_hooks::EVENT_OBJECT_CREATE
+                    | litewall_win::event_hooks::EVENT_OBJECT_SHOW
+                    | litewall_win::event_hooks::EVENT_OBJECT_UNCLOAKED
+            )
+        {
+            let mut class = [0u16; 64];
+            let len = unsafe { GetClassNameW(hwnd, &mut class) };
+            if len > 0 && strings::to_utf8_lossy(&class[..len as usize]) == "Windows.UI.Core.CoreWindow"
+            {
+                self.start_menu_dirty = true;
+            }
         }
         if self.taskbar_hud_settings.enabled
             && matches!(

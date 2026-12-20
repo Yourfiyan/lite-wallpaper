@@ -246,6 +246,7 @@ const CHK_SM_HIDE_SEARCH: i32 = 475;
 const CHK_SM_HIDE_FOOTER: i32 = 476;
 const LBL_SM_RADIUS: i32 = 477;
 const SLD_SM_RADIUS: i32 = 478;
+const CHK_SM_SEARCH_HOST: i32 = 479;
 
 const BTN_DESKTOP_TAB_STATS: i32 = 480;
 const CHK_HUD_ENABLED: i32 = 481;
@@ -1294,6 +1295,7 @@ fn control_specs() -> Vec<(Kind, &'static str, i32)> {
         (Kind::Button, "[ ] Hide footer", CHK_SM_HIDE_FOOTER),
         (Kind::Label, "Corner roundness · 28 px", LBL_SM_RADIUS),
         (Kind::Slider, "", SLD_SM_RADIUS),
+        (Kind::Button, "[x] Style Search flyout", CHK_SM_SEARCH_HOST),
         (Kind::Button, "[ ] Enable Desktop Widgets", CHK_WGT_ENABLED),
         (Kind::Button, "Lock All", BTN_WGT_LOCK_ALL),
         (Kind::Label, "Desktop Widgets off · Pick a widget below", LBL_WGT_STATUS),
@@ -1685,6 +1687,10 @@ impl App {
             (CHK_SM_HIDE_SEARCH, "Hide Start Menu top search box"),
             (CHK_SM_HIDE_FOOTER, "Hide Start Menu bottom account and power footer"),
             (SLD_SM_RADIUS, "Start Menu frame corner roundness in pixels"),
+            (
+                CHK_SM_SEARCH_HOST,
+                "Match the Start Menu style on the Windows 11 Search flyout (SearchHost.exe)",
+            ),
             (TAB_WIDGETS, "Desktop Widgets catalog and live widget customization"),
             (CHK_WGT_ENABLED, "Enable native interactive Desktop Widgets"),
             (BTN_WGT_LOCK_ALL, "Toggle global lock across all widgets"),
@@ -2841,6 +2847,7 @@ impl App {
             CHK_SM_HIDE_ALL,
             CHK_SM_HIDE_SEARCH,
             CHK_SM_HIDE_FOOTER,
+            CHK_SM_SEARCH_HOST,
             SLD_SM_OPACITY,
             SLD_SM_RADIUS,
         ] {
@@ -3411,6 +3418,9 @@ impl App {
         }
         if let Some(widget) = self.control_mut(CHK_SM_HIDE_FOOTER) {
             widget.text = check_text(sm.hide_footer, "Hide footer");
+        }
+        if let Some(widget) = self.control_mut(CHK_SM_SEARCH_HOST) {
+            widget.text = check_text(sm.style_search_host, "Style Search flyout");
         }
         if let Some(widget) = self.control_mut(SLD_SM_RADIUS) {
             widget.value = i32::from(sm.corner_radius);
@@ -6862,6 +6872,14 @@ impl App {
             self.job("start-menu-config", false);
             return true;
         }
+        if id == CHK_SM_SEARCH_HOST {
+            self.start_menu.style_search_host = !self.start_menu.style_search_host;
+            self.save_start_menu();
+            self.set_controls();
+            self.enabled();
+            self.job("start-menu-config", false);
+            return true;
+        }
         if id == CHK_HUD_ENABLED {
             self.taskbar_hud.enabled = !self.taskbar_hud.enabled;
             self.save_taskbar_hud();
@@ -10080,6 +10098,7 @@ mod wiring_tests {
             CHK_SM_HIDE_ALL,
             CHK_SM_HIDE_SEARCH,
             CHK_SM_HIDE_FOOTER,
+            CHK_SM_SEARCH_HOST,
             CHK_RADIAL_ENABLED,
             BTN_RADIAL_OPEN,
             BTN_RADIAL_MODE_BASE,

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Windows 11 Search Flyout Transparency:** The Start Menu style now also applies to the Search flyout (`SearchHost.exe`) that appears when you open Start and begin typing. The TAP attaches to the Search XAML tree (with AppContainer-safe shared memory/event permissions), makes the opaque root and results backgrounds transparent, tints the search box, and re-attaches cleanly when Windows restarts SearchHost. Controlled by a new *Style Search flyout* sub-toggle on Desktop → Start Menu; existing Start Menu and taskbar styling is unchanged.
+
 ## 3.0.2 — Bug-Fix Update: Live Video Playback & Windows 10 Taskbar Fixes
 
 - **Live Video & Image Startup (#16):** Live Direct3D 11 / DirectComposition playback now attaches independently even when Windows rejects static wallpaper verification (e.g., Windows Spotlight, Slideshow, Span, or Group Policy restrictions). Moved managed composed posters from `Pictures\LiteWallpaper` (often locked or redirected by OneDrive / Controlled Folder Access) to `%LOCALAPPDATA%\LiteWallpaper\posters`, added `PerMonitorV2` DPI context + `IDesktopWallpaper::Enable(true)` + async readback retry + single-monitor `SystemParametersInfoW` fallback + normalized Unicode/canonical path comparison, and preserved legacy `Pictures\LiteWallpaper` cleanup/restore compatibility.

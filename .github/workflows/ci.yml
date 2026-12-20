@@ -48,3 +48,39 @@ jobs:
             target/ci-package/*.zip
             target/ci-package/*.exe
             target/ci-package/LiteWallpaper-ci/build-identity.json
+  # Windows binaries artifact. Runs on every branch but the SearchHost
+  # transparency feature branch gets a dedicated, always-uploaded artifact so
+  # the Start + Search flyout build can be validated on real Windows 11 hosts.
+  windows-binaries:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build Release Windows binaries
+        shell: pwsh
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --release --workspace
+      - name: Collect binaries
+        shell: pwsh
+        run: |
+          $dest = "$env:GITHUB_WORKSPACE/target/windows-binaries"
+          New-Item -ItemType Directory -Path $dest -Force | Out-Null
+          foreach ($name in @('LiteWallpaper.exe', 'LiteWallpaperRuntime.exe', 'litewall_taskbar_tap.dll')) {
+            $src = Join-Path 'target/release' $name
+            if (-not (Test-Path -LiteralPath $src)) { throw "Missing expected binary: $name" }
+            Copy-Item -LiteralPath $src -Destination (Join-Path $dest $name)
+          }
+          Get-ChildItem -LiteralPath $dest -File | ForEach-Object {
+            "{0} {1} bytes sha256={2}" -f $_.Name, $_.Length, (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-release-binaries
+          if-no-files-found: error
+          path: |
+            target/windows-binaries/LiteWallpaper.exe
+            target/windows-binaries/LiteWallpaperRuntime.exe
+            target/windows-binaries/litewall_taskbar_tap.dll
